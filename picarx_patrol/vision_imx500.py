@@ -158,6 +158,72 @@ def parse_imx500_detection_outputs(
     return results
 
 
+DEFAULT_IMX500_MODEL_DIR = Path("/usr/share/imx500-models")
+DEFAULT_IMX500_MODEL_CANDIDATES: Tuple[str, ...] = (
+    "imx500_network_yolo11n_pp.rpk",
+    "imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk",
+    "imx500_network_nanodet_plus_416x416_pp.rpk",
+    "imx500_network_efficientdet_lite0_pp.rpk",
+    "imx500_network_yolov8n_pp.rpk",
+)
+
+
+def resolve_imx500_model_path(
+    configured_path: str,
+    search_dir: Path = DEFAULT_IMX500_MODEL_DIR,
+) -> Optional[Path]:
+    """Return the configured ``.rpk`` if present, else auto-discover an installed detection model."""
+    if configured_path:
+        cfg_file = Path(configured_path)
+        if cfg_file.is_file():
+            return cfg_file
+    if search_dir.is_dir():
+        for name in DEFAULT_IMX500_MODEL_CANDIDATES:
+            candidate = search_dir / name
+            if candidate.is_file():
+                return candidate
+        pp_models = sorted(search_dir.glob("*_pp.rpk"))
+        if pp_models:
+            return pp_models[0]
+    return None
+
+
+def check_imx500_firmware_installed(firmware_dir: Path = Path("/lib/firmware")) -> bool:
+    """Return True if IMX500 loader & main firmware files exist in ``/lib/firmware``."""
+    if not firmware_dir.is_dir():
+        return False
+    has_loader = any(firmware_dir.glob("imx500_loader.fpk*"))
+    has_main = any(firmware_dir.glob("imx500_firmware.fpk*"))
+    return has_loader and has_main
+
+
+def disable_imx500_i2c_autosuspend(sysfs_root: Path = Path("/sys/bus/i2c/devices")) -> bool:
+    """Best-effort disable runtime-PM autosuspend on IMX500 (0x1a) to avoid Pi 4 Unicam EIO wedges."""
+    if not sysfs_root.is_dir():
+        return False
+    updated = False
+    for dev_dir in sorted(sysfs_root.glob("*-001a")):
+        ctrl = dev_dir / "power" / "control"
+        if not ctrl.is_file():
+            continue
+        try:
+            current = ctrl.read_text(encoding="utf-8").strip()
+            if current != "on":
+                ctrl.write_text("on\n", encoding="utf-8")
+                logger.info("Disabled I2C runtime autosuspend on %s (power/control=on)", dev_dir.name)
+            updated = True
+        except OSError as exc:
+            logger.debug("Could not set %s=on: %s", ctrl, exc)
+    return updated
+
+
+def coerce_box_tuple(scaled: Any) -> Tuple[int, int, int, int]:
+    """Handle both Picamera2's 4-tuple ``(x, y, w, h)`` and Rectangle-like objects."""
+    if isinstance(scaled, (tuple, list)) and len(scaled) >= 4:
+        return (int(scaled[0]), int(scaled[1]), int(scaled[2]), int(scaled[3]))
+    return (int(scaled.x), int(scaled.y), int(scaled.width), int(scaled.height))
+
+
 def _make_placeholder_jpeg(width: int, height: int, text: str) -> bytes:
     if Image is None or ImageDraw is None:
         return b""
@@ -205,6 +271,8 @@ class VisionService:
 
         self._picam2: Any = None
         self._imx500: Any = None
+        self._intrinsics: Any = None
+        self._active_model_path: str = ""
         self._aruco_detector: Any = None
         self._aruco_dict: Any = None
         self._labels: Tuple[str, ...] = self._load_labels(labels_path)
@@ -216,6 +284,7 @@ class VisionService:
         self._map_png_provider: Optional[Callable[[], bytes]] = None
         self._tag_callbacks: List[Callable[[TagObservation], None]] = []
         self._backend_mode: str = "simulated" if simulate else "uninitialized"
+        self._last_error: str = ""
 
     @staticmethod
     def _load_labels(labels_path: str) -> Tuple[str, ...]:
@@ -292,39 +361,92 @@ class VisionService:
 
         from picamera2 import Picamera2  # type: ignore
 
-        model_file = Path(self.model_path)
-        if model_file.is_file():
+        disable_imx500_i2c_autosuspend()
+
+        if not check_imx500_firmware_installed():
+            logger.error(
+                "IMX500 sensor firmware (/lib/firmware/imx500_loader.fpk & imx500_firmware.fpk) "
+                "not found! Install with: sudo apt update && sudo apt install -y imx500-all && sudo reboot"
+            )
+
+        model_file = resolve_imx500_model_path(self.model_path)
+        if model_file is not None and str(model_file) != self.model_path:
+            logger.info(
+                "Configured IMX500 model '%s' not found; auto-selected installed model '%s'.",
+                self.model_path,
+                model_file,
+            )
+        elif model_file is None:
+            logger.warning(
+                "No IMX500 .rpk model found (configured='%s', dir='%s'). "
+                "Install 'imx500-all' for on-sensor AI.",
+                self.model_path,
+                DEFAULT_IMX500_MODEL_DIR,
+            )
+
+        if model_file is not None:
             try:
-                from picamera2.devices.imx500 import IMX500  # type: ignore
+                from picamera2.devices.imx500 import IMX500, NetworkIntrinsics  # type: ignore
 
                 # CRITICAL: IMX500 MUST be created before Picamera2!
                 self._imx500 = IMX500(str(model_file))
                 intrinsics = self._imx500.network_intrinsics
-                if intrinsics and getattr(intrinsics, "labels", None):
-                    self._labels = tuple(intrinsics.labels)
+                if not intrinsics:
+                    intrinsics = NetworkIntrinsics()
+                    intrinsics.task = "object detection"
+                if hasattr(intrinsics, "update_with_defaults"):
+                    intrinsics.update_with_defaults()
+                self._intrinsics = intrinsics
+
+                if not self.labels_path and getattr(intrinsics, "labels", None):
+                    raw_labels = list(intrinsics.labels)
+                    if getattr(intrinsics, "ignore_dash_labels", False):
+                        raw_labels = [lbl for lbl in raw_labels if lbl and lbl != "-"]
+                    if raw_labels:
+                        self._labels = tuple(raw_labels)
+
+                target_fps = float(self.fps)
+                inf_rate = getattr(intrinsics, "inference_rate", None)
+                if inf_rate and float(inf_rate) > 0:
+                    target_fps = min(target_fps, float(inf_rate))
+
                 self._picam2 = Picamera2(self._imx500.camera_num)
                 config = self._picam2.create_preview_configuration(
                     main={"size": (self.width, self.height), "format": "RGB888"},
-                    controls={"FrameRate": self.fps},
-                    buffer_count=4,
+                    controls={"FrameRate": target_fps},
+                    buffer_count=12,
                 )
                 self._imx500.show_network_fw_progress_bar()
-                self._picam2.configure(config)
-                self._picam2.start()
+                self._picam2.start(config, show_preview=False)
+                if getattr(intrinsics, "preserve_aspect_ratio", False):
+                    self._imx500.set_auto_aspect_ratio()
+                self._active_model_path = str(model_file)
                 self._backend_mode = "imx500"
-                logger.info("Started Raspberry Pi AI Camera (IMX500) with %s", model_file.name)
+                logger.info(
+                    "Started Raspberry Pi AI Camera (IMX500) with %s (fps=%.1f, labels=%d)",
+                    model_file.name,
+                    target_fps,
+                    len(self._labels),
+                )
                 return
             except Exception as exc:
                 logger.warning("IMX500 init failed (%s); falling back to plain Picamera2.", exc)
                 self._imx500 = None
+                self._intrinsics = None
+                if self._picam2 is not None:
+                    try:
+                        self._picam2.close()
+                    except Exception:
+                        pass
+                    self._picam2 = None
 
         self._picam2 = Picamera2()
         config = self._picam2.create_preview_configuration(
             main={"size": (self.width, self.height), "format": "RGB888"},
-            controls={"FrameRate": self.fps},
+            controls={"FrameRate": float(self.fps)},
+            buffer_count=6,
         )
-        self._picam2.configure(config)
-        self._picam2.start()
+        self._picam2.start(config, show_preview=False)
         self._backend_mode = "picamera2"
         logger.info("Started standard Picamera2 stream (no IMX500 model loaded).")
 
@@ -383,29 +505,39 @@ class VisionService:
     def _capture_loop(self) -> None:  # pragma: no cover - requires Pi hardware
         import cv2  # type: ignore
 
-        is_yolo = "yolo" in Path(self.model_path).name.lower()
+        active_name = Path(self._active_model_path or self.model_path).name.lower()
+        is_yolo = "yolo" in active_name
+        last_err_log = 0.0
         while self._running and self._picam2 is not None:
             try:
                 request = self._picam2.capture_request()
                 try:
-                    frame_rgb = request.make_array("main")
+                    # Picamera2's "RGB888" format stores pixels in BGR order (native for OpenCV).
+                    frame_bgr = request.make_array("main")
                     metadata = request.get_metadata()
                 finally:
                     request.release()
 
-                frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
                 detections: List[Detection] = []
                 if self._imx500 is not None:
                     np_outputs = self._imx500.get_outputs(metadata, add_batch=True)
                     if np_outputs is not None:
-                        intrinsics = self._imx500.network_intrinsics
-                        bbox_order = getattr(intrinsics, "bbox_order", "xy" if is_yolo else "yx")
-                        bbox_norm = getattr(intrinsics, "bbox_normalization", is_yolo)
+                        intrinsics = self._intrinsics or self._imx500.network_intrinsics
+                        raw_order = getattr(intrinsics, "bbox_order", None)
+                        raw_norm = getattr(intrinsics, "bbox_normalization", None)
+                        if is_yolo:
+                            # Official Raspberry Pi YOLO11n/YOLOv8n _pp.rpk models output pixel xyxy coords
+                            # and require --bbox-normalization --bbox-order xy even after update_with_defaults().
+                            bbox_order = "xy"
+                            bbox_norm = True
+                        else:
+                            bbox_order = raw_order if raw_order in ("xy", "yx") else "yx"
+                            bbox_norm = bool(raw_norm) if raw_norm is not None else False
                         in_size = self._imx500.get_input_size()
 
                         def _conv(coords: Sequence[float]) -> Tuple[int, int, int, int]:
                             scaled = self._imx500.convert_inference_coords(coords, metadata, self._picam2)
-                            return (int(scaled.x), int(scaled.y), int(scaled.width), int(scaled.height))
+                            return coerce_box_tuple(scaled)
 
                         detections = parse_imx500_detection_outputs(
                             np_outputs=np_outputs,
@@ -452,6 +584,7 @@ class VisionService:
                         self._annotated_jpeg = ann_buf.tobytes()
                     self._detections = detections
                     self._tags = tags
+                    self._last_error = ""
 
                 for tag in tags:
                     for cb in self._tag_callbacks:
@@ -460,8 +593,20 @@ class VisionService:
                         except Exception as exc:
                             logger.debug("Tag callback error: %s", exc)
             except Exception as exc:
-                logger.error("Vision capture error: %s", exc)
-                time.sleep(0.1)
+                now = time.time()
+                err_msg = str(exc)
+                if now - last_err_log >= 5.0:
+                    logger.error("Vision capture error: %s", err_msg)
+                    last_err_log = now
+                with self._lock:
+                    self._last_error = err_msg
+                    self._clean_jpeg = _make_placeholder_jpeg(
+                        self.width,
+                        self.height,
+                        f"Camera Error: {err_msg[:60]}",
+                    )
+                    self._annotated_jpeg = self._clean_jpeg
+                time.sleep(0.25)
 
     def _start_http_server(self) -> None:
         service = self
@@ -508,6 +653,8 @@ class VisionService:
                     payload = json.dumps(
                         {
                             "backend": service.backend_mode,
+                            "model": Path(service._active_model_path).name if service._active_model_path else None,
+                            "error": service._last_error or None,
                             "detections": [d.to_dict() for d in service.get_latest_detections()],
                             "tags": [t.to_dict() for t in service.get_latest_tags()],
                         }

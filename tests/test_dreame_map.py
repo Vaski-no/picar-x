@@ -72,6 +72,40 @@ class TestDreameMap(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertGreater(len(png), 500)
 
+    def test_area_as_dict_and_line_as_dict_from_ha_rest_api(self) -> None:
+        """HA REST API serializes Dreame Area/Line via as_dict() ({x0..x3, y0..y3, angle})."""
+        import json
+
+        raw = json.loads(SAMPLE_MAP.read_text(encoding="utf-8"))
+        attrs = raw.get("attributes", raw)
+        # Convert flat 8-element polygons into Tasshack/dreame-vacuum Area.as_dict() shape
+        attrs["no_go_areas"] = [
+            {
+                "x0": z[0],
+                "y0": z[1],
+                "x1": z[2],
+                "y1": z[3],
+                "x2": z[4],
+                "y2": z[5],
+                "x3": z[6],
+                "y3": z[7],
+                "angle": 0,
+            }
+            for z in attrs["no_go_areas"]
+        ]
+        attrs["virtual_walls"] = [{"x0": -3650, "y0": 2950, "x1": 800, "y1": 2950}]
+
+        apt = ApartmentMap.from_ha_attributes(attrs, entity_id="camera.goomba_map")
+        active_names = {r.name for r in apt.patrol_rooms()}
+        self.assertEqual(
+            active_names,
+            {"Living Room", "Hallway", "Kitchen", "Master Bedroom", "Secondary Bedroom"},
+        )
+        self.assertTrue(apt.rooms[1].excluded_by_no_go)  # Balcony
+        self.assertTrue(apt.rooms[7].excluded_by_no_go)  # Bathroom
+        self.assertEqual(len(apt.virtual_walls), 1)
+        self.assertEqual(apt.virtual_walls[0][0], WorldPose(-3650.0, 2950.0))
+
 
 if __name__ == "__main__":
     unittest.main()

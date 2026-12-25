@@ -124,6 +124,35 @@ class TestNavigatorAndVision(unittest.TestCase):
         finally:
             vision.stop()
 
+    def test_imx500_model_resolution_and_box_coercion(self) -> None:
+        import tempfile
+        from types import SimpleNamespace
+        from picarx_patrol.vision_imx500 import (
+            check_imx500_firmware_installed,
+            coerce_box_tuple,
+            resolve_imx500_model_path,
+        )
+
+        self.assertEqual(coerce_box_tuple((10.4, 20.1, 30, 40)), (10, 20, 30, 40))
+        self.assertEqual(coerce_box_tuple(SimpleNamespace(x=1, y=2, width=3, height=4)), (1, 2, 3, 4))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "models"
+            model_dir.mkdir()
+            ssd = model_dir / "imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk"
+            ssd.write_bytes(b"fake-rpk")
+
+            # Missing configured yolo11n should fall back to installed ssd_mobilenetv2
+            resolved = resolve_imx500_model_path(str(model_dir / "imx500_network_yolo11n_pp.rpk"), search_dir=model_dir)
+            self.assertEqual(resolved, ssd)
+
+            fw_dir = Path(tmp) / "fw"
+            fw_dir.mkdir()
+            self.assertFalse(check_imx500_firmware_installed(fw_dir))
+            (fw_dir / "imx500_loader.fpk").write_bytes(b"l")
+            (fw_dir / "imx500_firmware.fpk.zst").write_bytes(b"m")
+            self.assertTrue(check_imx500_firmware_installed(fw_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

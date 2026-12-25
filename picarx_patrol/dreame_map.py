@@ -230,14 +230,38 @@ def parse_point(raw: Any) -> Optional[WorldPose]:
 
 
 def parse_zone_polygon(raw_zone: Any) -> Optional[RectZone]:
-    """Convert Dreame 8-value polygon ``[x0,y0,x1,y1,x2,y2,x3,y3]`` or 4-value box to RectZone."""
+    """Convert Dreame 8-value polygon, 4-value box, or ``Area.as_dict()`` to RectZone.
+
+    Home Assistant's REST API serializes ``Tasshack/dreame-vacuum`` ``Area`` objects via
+    ``Area.as_dict()`` as ``{x0, y0, x1, y1, x2, y2, x3, y3, angle}``, where ``(x0, y0)``
+    and ``(x1, y1)`` are adjacent corners along one edge. Reading all present corner
+    pairs preserves the full rectangle bounds (and accounts for optional ``angle``).
+    """
     if isinstance(raw_zone, RectZone):
         return raw_zone
     if isinstance(raw_zone, dict):
-        keys = ("x0", "y0", "x1", "y1")
-        if all(k in raw_zone for k in keys):
-            xs = [float(raw_zone["x0"]), float(raw_zone["x1"])]
-            ys = [float(raw_zone["y0"]), float(raw_zone["y1"])]
+        pts: List[Tuple[float, float]] = []
+        for idx in range(4):
+            xk, yk = f"x{idx}", f"y{idx}"
+            if xk in raw_zone and yk in raw_zone and raw_zone[xk] is not None and raw_zone[yk] is not None:
+                pts.append((float(raw_zone[xk]), float(raw_zone[yk])))
+        if len(pts) >= 2:
+            angle = raw_zone.get("angle")
+            if angle and len(pts) == 4:
+                theta = -float(angle) * math.pi / 180.0
+                cos_a = math.cos(theta)
+                sin_a = math.sin(theta)
+                cx = sum(p[0] for p in pts) / 4.0
+                cy = sum(p[1] for p in pts) / 4.0
+                pts = [
+                    (
+                        (px - cx) * cos_a + (py - cy) * sin_a + cx,
+                        -(px - cx) * sin_a + (py - cy) * cos_a + cy,
+                    )
+                    for px, py in pts
+                ]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
             return RectZone(min(xs), min(ys), max(xs), max(ys))
         return None
     if isinstance(raw_zone, (list, tuple)):
@@ -321,7 +345,14 @@ class ApartmentMap:
 
         virtual_walls: List[Tuple[WorldPose, WorldPose]] = []
         for wall in attributes.get("virtual_walls") or []:
-            if isinstance(wall, (list, tuple)) and len(wall) >= 4:
+            if isinstance(wall, dict) and all(k in wall for k in ("x0", "y0", "x1", "y1")):
+                virtual_walls.append(
+                    (
+                        WorldPose(float(wall["x0"]), float(wall["y0"])),
+                        WorldPose(float(wall["x1"]), float(wall["y1"])),
+                    )
+                )
+            elif isinstance(wall, (list, tuple)) and len(wall) >= 4:
                 virtual_walls.append(
                     (WorldPose(float(wall[0]), float(wall[1])), WorldPose(float(wall[2]), float(wall[3])))
                 )
