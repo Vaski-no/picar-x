@@ -153,6 +153,24 @@ class TestNavigatorAndVision(unittest.TestCase):
             (fw_dir / "imx500_firmware.fpk.zst").write_bytes(b"m")
             self.assertTrue(check_imx500_firmware_installed(fw_dir))
 
+    def test_camera_rotation_180_sets_flips(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("CAMERA_ROTATION=180\n", encoding="utf-8")
+            old = {k: os.environ.pop(k, None) for k in ("CAMERA_ROTATION", "CAMERA_HFLIP", "CAMERA_VFLIP")}
+            try:
+                cfg = PatrolConfig.from_env(env_path=env_file, simulate=True)
+                self.assertTrue(cfg.camera_hflip)
+                self.assertTrue(cfg.camera_vflip)
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

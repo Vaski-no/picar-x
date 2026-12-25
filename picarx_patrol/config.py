@@ -89,6 +89,8 @@ class PatrolConfig:
     camera_width: int = 640
     camera_height: int = 480
     camera_fps: int = 15
+    camera_hflip: bool = False
+    camera_vflip: bool = False
     enable_apriltags: bool = True
 
     # Safety & mobility tuning (conservative defaults for wood apartment floors)
@@ -118,6 +120,7 @@ class PatrolConfig:
     def from_env(cls, env_path: Optional[Path] = None, simulate: bool = False) -> "PatrolConfig":
         load_dotenv_file(env_path)
         default_data_dir = Path(__file__).resolve().parent.parent / "data"
+        rot_180 = (_env_int("CAMERA_ROTATION", 0) % 360) == 180
         return cls(
             ha_url=os.getenv("HA_URL", "http://homeassistant.local:8123").rstrip("/"),
             ha_token=os.getenv("HA_TOKEN", ""),
@@ -143,6 +146,8 @@ class PatrolConfig:
             camera_width=_env_int("CAMERA_WIDTH", 640),
             camera_height=_env_int("CAMERA_HEIGHT", 480),
             camera_fps=_env_int("CAMERA_FPS", 15),
+            camera_hflip=_env_bool("CAMERA_HFLIP", rot_180),
+            camera_vflip=_env_bool("CAMERA_VFLIP", rot_180),
             enable_apriltags=_env_bool("ENABLE_APRILTAGS", True),
             cruise_speed=_env_int("CRUISE_SPEED", 25),
             turn_speed=_env_int("TURN_SPEED", 22),

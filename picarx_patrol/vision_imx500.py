@@ -247,6 +247,8 @@ class VisionService:
         width: int = 640,
         height: int = 480,
         fps: int = 15,
+        hflip: bool = False,
+        vflip: bool = False,
         enable_apriltags: bool = True,
         stream_host: str = "0.0.0.0",
         stream_port: int = 9000,
@@ -258,6 +260,8 @@ class VisionService:
         self.width = width
         self.height = height
         self.fps = fps
+        self.hflip = hflip
+        self.vflip = vflip
         self.enable_apriltags = enable_apriltags
         self.stream_host = stream_host
         self.stream_port = stream_port
@@ -361,6 +365,12 @@ class VisionService:
 
         from picamera2 import Picamera2  # type: ignore
 
+        cam_transform = None
+        if self.hflip or self.vflip:
+            from libcamera import Transform  # type: ignore
+
+            cam_transform = Transform(hflip=int(self.hflip), vflip=int(self.vflip))
+
         disable_imx500_i2c_autosuspend()
 
         if not check_imx500_firmware_installed():
@@ -411,11 +421,14 @@ class VisionService:
                     target_fps = min(target_fps, float(inf_rate))
 
                 self._picam2 = Picamera2(self._imx500.camera_num)
-                config = self._picam2.create_preview_configuration(
-                    main={"size": (self.width, self.height), "format": "RGB888"},
-                    controls={"FrameRate": target_fps},
-                    buffer_count=12,
-                )
+                cfg_kwargs: Dict[str, Any] = {
+                    "main": {"size": (self.width, self.height), "format": "RGB888"},
+                    "controls": {"FrameRate": target_fps},
+                    "buffer_count": 12,
+                }
+                if cam_transform is not None:
+                    cfg_kwargs["transform"] = cam_transform
+                config = self._picam2.create_preview_configuration(**cfg_kwargs)
                 self._imx500.show_network_fw_progress_bar()
                 self._picam2.start(config, show_preview=False)
                 if getattr(intrinsics, "preserve_aspect_ratio", False):
@@ -423,10 +436,12 @@ class VisionService:
                 self._active_model_path = str(model_file)
                 self._backend_mode = "imx500"
                 logger.info(
-                    "Started Raspberry Pi AI Camera (IMX500) with %s (fps=%.1f, labels=%d)",
+                    "Started Raspberry Pi AI Camera (IMX500) with %s (fps=%.1f, labels=%d, hflip=%s, vflip=%s)",
                     model_file.name,
                     target_fps,
                     len(self._labels),
+                    self.hflip,
+                    self.vflip,
                 )
                 return
             except Exception as exc:
@@ -441,14 +456,17 @@ class VisionService:
                     self._picam2 = None
 
         self._picam2 = Picamera2()
-        config = self._picam2.create_preview_configuration(
-            main={"size": (self.width, self.height), "format": "RGB888"},
-            controls={"FrameRate": float(self.fps)},
-            buffer_count=6,
-        )
+        cfg_kwargs = {
+            "main": {"size": (self.width, self.height), "format": "RGB888"},
+            "controls": {"FrameRate": float(self.fps)},
+            "buffer_count": 6,
+        }
+        if cam_transform is not None:
+            cfg_kwargs["transform"] = cam_transform
+        config = self._picam2.create_preview_configuration(**cfg_kwargs)
         self._picam2.start(config, show_preview=False)
         self._backend_mode = "picamera2"
-        logger.info("Started standard Picamera2 stream (no IMX500 model loaded).")
+        logger.info("Started standard Picamera2 stream (no IMX500 model loaded, hflip=%s, vflip=%s).", self.hflip, self.vflip)
 
     def start(self, start_http: bool = True) -> None:
         if self._running:
