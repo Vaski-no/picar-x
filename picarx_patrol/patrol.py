@@ -1,0 +1,678 @@
+"""Home Patrol & Search-and-Find orchestrator with IMX500, Frigate, and optional VLM.
+
+Combines:
+- On-sensor IMX500 YOLO11n real-time detections (80 COCO classes)
+- Frigate + Google Coral MQTT events & face recognition (``sub_label`` / ``tracked_object_update``)
+- Dreame X60 Ultra apartment room list & Goomba collision avoidance
+- Optional OpenAI Vision (``gpt-4o-mini``) structured JSON verification for non-COCO items
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import json
+import logging
+from pathlib import Path
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.request
+
+from .config import PatrolConfig
+from .dreame_map import ApartmentMap
+from .navigator import SafetyNavigator
+from .vision_imx500 import COCO_LABELS, Detection, VisionService
+
+logger = logging.getLogger(__name__)
+
+# Norwegian + English everyday aliases -> COCO class names
+TARGET_ALIASES: Dict[str, str] = {
+    "person": "person",
+    "menneske": "person",
+    "folk": "person",
+    "noen": "person",
+    "katt": "cat",
+    "katten": "cat",
+    "pus": "cat",
+    "cat": "cat",
+    "hund": "dog",
+    "hunden": "dog",
+    "dog": "dog",
+    "mobil": "cell phone",
+    "mobilen": "cell phone",
+    "telefon": "cell phone",
+    "telefonen": "cell phone",
+    "phone": "cell phone",
+    "cell phone": "cell phone",
+    "fjernkontroll": "remote",
+    "fjernkontrollen": "remote",
+    "remote": "remote",
+    "sekk": "backpack",
+    "ryggsekk": "backpack",
+    "backpack": "backpack",
+    "veske": "handbag",
+    "handbag": "handbag",
+    "kopp": "cup",
+    "koppen": "cup",
+    "krus": "cup",
+    "cup": "cup",
+    "flaske": "bottle",
+    "flasken": "bottle",
+    "bottle": "bottle",
+    "laptop": "laptop",
+    "pc": "laptop",
+    "datamaskin": "laptop",
+    "bok": "book",
+    "boken": "book",
+    "book": "book",
+    "stol": "chair",
+    "chair": "chair",
+    "sofa": "couch",
+    "couch": "couch",
+    "seng": "bed",
+    "bed": "bed",
+    "tv": "tv",
+    "ball": "sports ball",
+    "bamse": "teddy bear",
+    "paraply": "umbrella",
+    "umbrella": "umbrella",
+    "koffert": "suitcase",
+    "suitcase": "suitcase",
+    "saks": "scissors",
+    "scissors": "scissors",
+    "tastatur": "keyboard",
+    "keyboard": "keyboard",
+    "mus": "mouse",
+    "mouse": "mouse",
+}
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    """Normalized household search query."""
+
+    raw_text: str
+    coco_label: Optional[str]  # Matches IMX500 + Frigate object labels
+    identity_name: Optional[str]  # Matches Frigate face_recognition sub_label
+    use_vlm_fallback: bool = False  # True for non-COCO items like keys/glasses
+
+
+def resolve_search_target(query: str) -> SearchQuery:
+    """Interpret a Norwegian or English search target (object or household person name)."""
+    cleaned = query.strip()
+    lowered = cleaned.lower()
+
+    # Strip common Norwegian/English lead-ins ("finn ...", "find ...", "hvor er ...")
+    for prefix in (
+        "finn ", "kan du finne ", "let etter ", "hvor er ", "søk etter ",
+        "find ", "search for ", "where is ", "look for ",
+    ):
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip(" ?!.")
+            lowered = cleaned.lower()
+            break
+
+    if lowered in TARGET_ALIASES:
+        return SearchQuery(raw_text=cleaned, coco_label=TARGET_ALIASES[lowered], identity_name=None)
+    if lowered in COCO_LABELS:
+        return SearchQuery(raw_text=cleaned, coco_label=lowered, identity_name=None)
+
+    # Check if any alias is contained inside a longer phrase (e.g. "mobilen min")
+    for alias, coco in TARGET_ALIASES.items():
+        if f" {alias} " in f" {lowered} ":
+            return SearchQuery(raw_text=cleaned, coco_label=coco, identity_name=None)
+
+    # Single capitalized word or unknown single word -> could be a household member name (Frigate face ID)
+    # OR a non-COCO object (e.g., "nøkler", "keys", "briller") -> match Frigate sub_label + allow VLM fallback!
+    tokens = cleaned.split()
+    identity_candidate = cleaned if len(tokens) <= 2 and cleaned else None
+    return SearchQuery(
+        raw_text=cleaned,
+        coco_label="person" if identity_candidate and cleaned[0:1].isupper() else None,
+        identity_name=identity_candidate,
+        use_vlm_fallback=True,
+    )
+
+
+@dataclass
+class Sighting:
+    label: str
+    room: str
+    confidence: float
+    source: str  # "imx500", "frigate", "vlm"
+    timestamp: float = field(default_factory=time.time)
+    identity: Optional[str] = None
+    pose: Optional[Dict[str, Any]] = None
+    snapshot_path: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "label": self.label,
+            "identity": self.identity,
+            "room": self.room,
+            "confidence": round(self.confidence, 3),
+            "source": self.source,
+            "timestamp": round(self.timestamp, 1),
+            "pose": self.pose,
+            "snapshot_path": self.snapshot_path,
+        }
+
+
+class SightingsStore:
+    """Persistent household 'last seen' memory across patrols."""
+
+    def __init__(self, path: Path, max_history: int = 200):
+        self.path = path
+        self.max_history = max_history
+        self._lock = threading.Lock()
+        self._latest_by_key: Dict[str, Sighting] = {}
+        self._history: List[Sighting] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            for key, item in (raw.get("latest") or {}).items():
+                self._latest_by_key[key] = Sighting(**item)
+        except Exception as exc:
+            logger.warning("Could not load sightings store %s: %s", self.path, exc)
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "latest": {k: v.to_dict() for k, v in self._latest_by_key.items()},
+                "recent": [s.to_dict() for s in self._history[-30:]],
+            }
+            self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Could not save sightings store: %s", exc)
+
+    def record(self, sighting: Sighting) -> None:
+        with self._lock:
+            key = (sighting.identity or sighting.label).lower()
+            self._latest_by_key[key] = sighting
+            if sighting.identity:
+                self._latest_by_key[sighting.label.lower()] = sighting
+            self._history.append(sighting)
+            if len(self._history) > self.max_history:
+                self._history = self._history[-self.max_history:]
+            self._save()
+
+    def lookup(self, key: str) -> Optional[Sighting]:
+        with self._lock:
+            return self._latest_by_key.get(key.strip().lower())
+
+    def latest_all(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [s.to_dict() for s in self._latest_by_key.values()]
+
+
+def verify_target_with_openai_vision(
+    jpeg_bytes: bytes,
+    target_description: str,
+    api_key: str,
+    model: str = "gpt-4o-mini",
+    timeout_s: float = 15.0,
+) -> Tuple[bool, str]:
+    """Ask OpenAI Vision (strict JSON, no eval) whether ``target_description`` is visible."""
+    if not api_key or not jpeg_bytes:
+        return (False, "")
+
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    body = {
+        "model": model,
+        "response_format": {"type": "json_object"},
+        "max_tokens": 120,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You inspect a robot car camera frame. Reply ONLY with JSON: "
+                    '{"found": true/false, "confidence": 0.0-1.0, "summary": "short description"}'
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Is '{target_description}' clearly visible in this frame?",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
+                    },
+                ],
+            },
+        ],
+    }
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+        content = parsed["choices"][0]["message"]["content"]
+        result = json.loads(content)
+        found = bool(result.get("found")) and float(result.get("confidence", 0.0)) >= 0.55
+        return (found, str(result.get("summary", "")))
+    except Exception as exc:
+        logger.warning("OpenAI Vision check failed: %s", exc)
+        return (False, "")
+
+
+class PatrolEngine:
+    """State machine managing Idle, Patrol, Search-and-Find, and Follow modes."""
+
+    VALID_MODES = ("idle", "patrol_all", "patrol_room", "search_and_find", "follow_person", "manual")
+
+    def __init__(
+        self,
+        config: PatrolConfig,
+        apartment_map: ApartmentMap,
+        vision: VisionService,
+        navigator: SafetyNavigator,
+        sightings: Optional[SightingsStore] = None,
+    ):
+        self.config = config
+        self.apartment_map = apartment_map
+        self.vision = vision
+        self.navigator = navigator
+        self.sightings = sightings or SightingsStore(config.data_dir / "sightings.json")
+
+        self._lock = threading.Lock()
+        self._mode: str = "idle"
+        self._target_room: str = (
+            apartment_map.patrol_rooms()[0].name if apartment_map.patrol_rooms() else "Living Room"
+        )
+        self._search_target: str = ""
+        self._active_query: Optional[SearchQuery] = None
+        self._cancel_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+
+        # Recent Frigate face/object detections injected via MQTT
+        self._frigate_recent: List[Sighting] = []
+
+        # Callbacks for HA MQTT bridge
+        self.on_status_change: Optional[Callable[[Dict[str, Any]], None]] = None
+        self.on_sighting: Optional[Callable[[Sighting], None]] = None
+        self.on_search_found: Optional[Callable[[Sighting, bytes], None]] = None
+
+        # Optional SunFounder 2.1.x local offline TTS (Piper / Espeak)
+        self._tts: Any = self._init_tts()
+
+        # Wire AprilTag observations to navigator localization
+        self.vision.register_tag_callback(self._handle_apriltag)
+        # Wire Patrol Map overlay renderer into VisionService HTTP endpoint
+        self.vision.set_map_png_provider(self.render_patrol_map_png)
+
+    def _init_tts(self) -> Any:
+        if not self.config.enable_tts or self.config.simulate:
+            return None
+        try:
+            from picarx.utils import enable_speaker  # type: ignore
+
+            enable_speaker()
+        except Exception:
+            pass
+        try:
+            engine = self.config.tts_engine.strip().lower()
+            if engine == "piper":
+                from picarx.tts import Piper  # type: ignore
+
+                return Piper(model=self.config.tts_model)
+            from picarx.tts import Espeak  # type: ignore
+
+            return Espeak()
+        except Exception as exc:
+            logger.warning("2.1.x local TTS init skipped (%s)", exc)
+            return None
+
+    def _speak_async(self, text: str) -> None:
+        if self._tts is None or not text:
+            return
+
+        def _say() -> None:
+            try:
+                self._tts.say(text)
+            except Exception as exc:
+                logger.debug("TTS say error: %s", exc)
+
+        threading.Thread(target=_say, name="picarx-tts", daemon=True).start()
+
+    def _handle_apriltag(self, tag: Any) -> None:
+        room = self.navigator.on_apriltag_observed(tag)
+        if room:
+            self._emit_status()
+
+    @property
+    def mode(self) -> str:
+        with self._lock:
+            return self._mode
+
+    def get_status(self) -> Dict[str, Any]:
+        safety = self.navigator.get_safety_status()
+        with self._lock:
+            return {
+                "mode": self._mode,
+                "current_room": self.navigator.current_room,
+                "target_room": self._target_room,
+                "search_target": self._search_target,
+                "distance_cm": round(safety.distance_cm, 1),
+                "obstacle_blocked": safety.obstacle_blocked,
+                "cliff_detected": safety.cliff_detected,
+                "vision_backend": self.vision.backend_mode,
+                "pose": self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+            }
+
+    def _emit_status(self) -> None:
+        if self.on_status_change:
+            try:
+                self.on_status_change(self.get_status())
+            except Exception as exc:
+                logger.debug("Status callback error: %s", exc)
+
+    def update_apartment_map(self, apartment_map: ApartmentMap) -> None:
+        with self._lock:
+            self.apartment_map = apartment_map
+        self.navigator.set_apartment_map(apartment_map)
+        self._emit_status()
+
+    def render_patrol_map_png(self) -> bytes:
+        with self._lock:
+            apt = self.apartment_map
+        return apt.render_overlay_png(
+            car_pose=self.navigator.current_pose,
+            car_room=self.navigator.current_room,
+            sightings=self.sightings.latest_all(),
+        )
+
+    def set_target_room(self, room_name: str) -> bool:
+        rm = self.apartment_map.room_by_name(room_name)
+        if not rm or not rm.patrol_enabled:
+            logger.warning("Ignoring invalid or no-go room '%s'", room_name)
+            return False
+        with self._lock:
+            self._target_room = rm.name
+        self._emit_status()
+        return True
+
+    def set_search_target(self, target_text: str) -> SearchQuery:
+        query = resolve_search_target(target_text)
+        with self._lock:
+            self._search_target = query.raw_text
+            self._active_query = query
+        self._emit_status()
+        return query
+
+    def set_mode(self, mode: str, target_room: Optional[str] = None, search_target: Optional[str] = None) -> None:
+        mode = mode.strip().lower()
+        if mode not in self.VALID_MODES:
+            raise ValueError(f"Unsupported mode '{mode}'. Valid: {self.VALID_MODES}")
+
+        if target_room:
+            self.set_target_room(target_room)
+        if search_target is not None:
+            self.set_search_target(search_target)
+
+        # Cancel any running worker cleanly
+        self.stop_active_task()
+
+        with self._lock:
+            self._mode = mode
+        self._emit_status()
+
+        if mode in ("patrol_all", "patrol_room", "search_and_find", "follow_person"):
+            self._cancel_event.clear()
+            self._worker_thread = threading.Thread(
+                target=self._run_mode_worker, args=(mode,), name=f"patrol-{mode}", daemon=True
+            )
+            self._worker_thread.start()
+
+    def stop_active_task(self) -> None:
+        self._cancel_event.set()
+        if self._worker_thread and self._worker_thread.is_alive() and threading.current_thread() is not self._worker_thread:
+            self._worker_thread.join(timeout=3.0)
+        self.navigator.emergency_stop()
+        with self._lock:
+            self._mode = "idle"
+        self._emit_status()
+
+    def ingest_frigate_detection(
+        self,
+        label: str,
+        confidence: float = 0.8,
+        identity: Optional[str] = None,
+    ) -> Sighting:
+        """Record an object or recognized face from Frigate MQTT (Coral on Home Assistant)."""
+        sighting = Sighting(
+            label=label.lower(),
+            identity=identity,
+            room=self.navigator.current_room,
+            confidence=confidence,
+            source="frigate",
+            pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+        )
+        self.sightings.record(sighting)
+        with self._lock:
+            self._frigate_recent.append(sighting)
+            # Keep last 20 seconds
+            cutoff = time.time() - 20.0
+            self._frigate_recent = [s for s in self._frigate_recent if s.timestamp >= cutoff]
+        if self.on_sighting:
+            self.on_sighting(sighting)
+        return sighting
+
+    def _save_snapshot(self, tag: str, annotated: bool = True) -> Tuple[Optional[str], bytes]:
+        jpeg = self.vision.get_snapshot_jpeg(annotated=annotated)
+        if not jpeg:
+            return (None, b"")
+        snap_dir = self.config.data_dir / "snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        safe = "".join(c if c.isalnum() else "_" for c in tag.lower())[:32]
+        path = snap_dir / f"{ts}_{safe}.jpg"
+        path.write_bytes(jpeg)
+        return (str(path), jpeg)
+
+    def _matches_query(self, query: SearchQuery) -> Optional[Sighting]:
+        """Check IMX500 detections, recent Frigate face/object events, and optional VLM."""
+        # 1. Check recent Frigate face recognition / Coral detections first (for person names!)
+        now = time.time()
+        with self._lock:
+            recent_frigate = [s for s in self._frigate_recent if (now - s.timestamp) <= 8.0]
+
+        if query.identity_name:
+            want_id = query.identity_name.lower()
+            for fs in reversed(recent_frigate):
+                if fs.identity and want_id in fs.identity.lower():
+                    return fs
+
+        # 2. Check on-sensor IMX500 detections
+        dets = self.vision.get_latest_detections(max_age_s=2.0)
+        if query.coco_label:
+            for det in dets:
+                if det.label.lower() == query.coco_label.lower():
+                    # If user searched for a specific person's name, wait briefly for Frigate face ID
+                    if query.identity_name and query.coco_label == "person":
+                        continue
+                    snap_path, _ = self._save_snapshot(det.label)
+                    sighting = Sighting(
+                        label=det.label,
+                        room=self.navigator.current_room,
+                        confidence=det.confidence,
+                        source="imx500",
+                        pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+                        snapshot_path=snap_path,
+                    )
+                    self.sightings.record(sighting)
+                    return sighting
+
+        # 3. Also check Frigate object labels if IMX500 missed or model differs
+        if query.coco_label and not query.identity_name:
+            for fs in reversed(recent_frigate):
+                if fs.label.lower() == query.coco_label.lower():
+                    return fs
+
+        # 4. Optional OpenAI Vision fallback for non-COCO items (keys, glasses, etc.)
+        if query.use_vlm_fallback and self.config.openai_api_key and query.raw_text:
+            clean_jpeg = self.vision.get_snapshot_jpeg(annotated=False)
+            found, summary = verify_target_with_openai_vision(
+                clean_jpeg,
+                query.raw_text,
+                api_key=self.config.openai_api_key,
+                model=self.config.openai_vision_model,
+            )
+            if found:
+                snap_path, _ = self._save_snapshot(query.raw_text, annotated=False)
+                sighting = Sighting(
+                    label=query.raw_text,
+                    identity=summary or None,
+                    room=self.navigator.current_room,
+                    confidence=0.85,
+                    source="vlm",
+                    pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+                    snapshot_path=snap_path,
+                )
+                self.sightings.record(sighting)
+                return sighting
+
+        return None
+
+    def _log_imx500_observations(self) -> None:
+        """Record interesting IMX500 detections into SightingsStore during patrol sweeps."""
+        interesting = {"person", "cat", "dog", "cell phone", "remote", "backpack", "laptop", "bottle", "cup"}
+        for det in self.vision.get_latest_detections(max_age_s=1.5):
+            if det.label.lower() in interesting and det.confidence >= self.config.detection_threshold:
+                sighting = Sighting(
+                    label=det.label,
+                    room=self.navigator.current_room,
+                    confidence=det.confidence,
+                    source="imx500",
+                    pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+                )
+                self.sightings.record(sighting)
+                if self.on_sighting:
+                    self.on_sighting(sighting)
+
+    def _run_mode_worker(self, mode: str) -> None:
+        try:
+            if mode == "patrol_all":
+                self._run_patrol_rooms(self.apartment_map.plan_patrol_order(start_room=self.navigator.current_room))
+            elif mode == "patrol_room":
+                rm = self.apartment_map.room_by_name(self._target_room)
+                if rm and rm.patrol_enabled:
+                    self._run_patrol_rooms([rm])
+            elif mode == "search_and_find":
+                query = self._active_query or resolve_search_target(self._search_target or "person")
+                self._run_search_and_find(query)
+            elif mode == "follow_person":
+                self._run_follow_person()
+        except Exception as exc:
+            logger.exception("Error in patrol worker (%s): %s", mode, exc)
+        finally:
+            self.navigator.emergency_stop()
+            with self._lock:
+                if self._mode == mode:
+                    self._mode = "idle"
+            self._emit_status()
+
+    def _run_patrol_rooms(self, rooms: List[Any]) -> None:
+        for room in rooms:
+            if self._cancel_event.is_set():
+                return
+            logger.info("Patrolling room: %s", room.name)
+            self.navigator.current_room = room.name
+            self._emit_status()
+
+            # Sweep before driving
+            self.navigator.sweep_room(
+                on_step=lambda _pan: (self._log_imx500_observations(), False)[1],
+                cancel_event=self._cancel_event,
+            )
+            if self._cancel_event.is_set():
+                return
+
+            # Advance cautiously across the room, using K-turn if an obstacle blocks the way
+            if not self.navigator.safe_forward(duration_s=1.2, cancel_event=self._cancel_event):
+                self.navigator.k_turn_escape(cancel_event=self._cancel_event)
+
+            # Second sweep at the new vantage point
+            self.navigator.sweep_room(
+                on_step=lambda _pan: (self._log_imx500_observations(), False)[1],
+                cancel_event=self._cancel_event,
+            )
+
+    def _run_search_and_find(self, query: SearchQuery) -> Optional[Sighting]:
+        rooms = self.apartment_map.plan_patrol_order(start_room=self.navigator.current_room)
+        # Prioritize room where the target was last seen!
+        prior = self.sightings.lookup(query.identity_name or query.coco_label or query.raw_text)
+        if prior:
+            prior_rm = self.apartment_map.room_by_name(prior.room)
+            if prior_rm and prior_rm in rooms:
+                rooms.remove(prior_rm)
+                rooms.insert(0, prior_rm)
+
+        found_sighting: List[Sighting] = []
+
+        def _check_step(_pan: float) -> bool:
+            self._log_imx500_observations()
+            hit = self._matches_query(query)
+            if hit:
+                found_sighting.append(hit)
+                return True
+            return False
+
+        for room in rooms:
+            if self._cancel_event.is_set():
+                return None
+            logger.info("Searching for '%s' in %s...", query.raw_text, room.name)
+            self.navigator.current_room = room.name
+            self._emit_status()
+
+            if self.navigator.sweep_room(on_step=_check_step, cancel_event=self._cancel_event):
+                break
+            if self._cancel_event.is_set():
+                return None
+
+            if not self.navigator.safe_forward(duration_s=1.2, cancel_event=self._cancel_event):
+                self.navigator.k_turn_escape(cancel_event=self._cancel_event)
+
+            if self.navigator.sweep_room(on_step=_check_step, cancel_event=self._cancel_event):
+                break
+
+        if found_sighting:
+            hit = found_sighting[0]
+            _, jpeg = self._save_snapshot(hit.identity or hit.label, annotated=True)
+            who = hit.identity or hit.label
+            logger.info("FOUND '%s' in %s (source=%s)!", who, hit.room, hit.source)
+            self._speak_async(f"Found {who} in {hit.room}")
+            if self.on_search_found:
+                self.on_search_found(hit, jpeg)
+            return hit
+        logger.info("Search finished: '%s' not found.", query.raw_text)
+        return None
+
+    def _run_follow_person(self) -> None:
+        while not self._cancel_event.is_set():
+            dets = self.vision.get_latest_detections(max_age_s=1.0)
+            people = [d for d in dets if d.label.lower() == "person"]
+            if people:
+                # Track largest (closest) person
+                target = max(people, key=lambda d: d.width * d.height)
+                self.navigator.track_detection_step(
+                    target, self.vision.width, self.vision.height, follow_drive=True
+                )
+            else:
+                self.navigator.emergency_stop()
+            time.sleep(0.08)

@@ -1,0 +1,5 @@
+# Python dependencies for picarx_patrol on Raspberry Pi 4B (Bookworm / Trixie)
+# Install system camera & OpenCV packages via apt first:
+#   sudo apt update && sudo apt install -y imx500-all python3-picamera2 python3-opencv python3-pil
+paho-mqtt>=2.0.0
+Pillow>=10.0.0

@@ -29,6 +29,7 @@ Issues = "https://github.com/sunfounder/picar-x/issues"
 [tool.setuptools]
 packages = [
   "picarx",
+  "picarx_patrol",
 ]
 
 [tool.setuptools.dynamic]

@@ -1,0 +1,163 @@
+"""Unit tests for PatrolEngine, Norwegian/English search & STT parsing, and Frigate MQTT."""
+
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+from picarx_patrol.config import PatrolConfig
+from picarx_patrol.dreame_map import load_apartment_map_from_file
+from picarx_patrol.ha_mqtt import (
+    HomeAssistantMqttBridge,
+    parse_frigate_mqtt_message,
+    parse_voice_command,
+)
+from picarx_patrol.navigator import SafetyNavigator, SimulatedCar
+from picarx_patrol.patrol import PatrolEngine, SightingsStore, resolve_search_target
+from picarx_patrol.vision_imx500 import Detection, VisionService
+
+SAMPLE_MAP = Path(__file__).resolve().parent.parent / "config" / "goomba_map_sample.json"
+
+
+class MockMqttClient:
+    def __init__(self) -> None:
+        self.subscribed = []
+        self.published = []
+
+    def subscribe(self, topic: str) -> None:
+        self.subscribed.append(topic)
+
+    def publish(self, topic: str, payload, retain: bool = False) -> None:
+        self.published.append((topic, payload, retain))
+
+
+class TestPatrolAndMqtt(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.apt = load_apartment_map_from_file(SAMPLE_MAP)
+        self.cfg = PatrolConfig(
+            simulate=True,
+            data_dir=Path(self.tmpdir.name),
+            patrol_sweep_pause_s=0.01,
+        )
+        self.car = SimulatedCar(distance_cm=150.0)
+        self.nav = SafetyNavigator(car=self.car, config=self.cfg, apartment_map=self.apt)
+        self.vision = VisionService(simulate=True)
+        self.store = SightingsStore(Path(self.tmpdir.name) / "sightings.json")
+        self.engine = PatrolEngine(
+            config=self.cfg,
+            apartment_map=self.apt,
+            vision=self.vision,
+            navigator=self.nav,
+            sightings=self.store,
+        )
+
+    def tearDown(self) -> None:
+        self.engine.stop_active_task()
+        self.tmpdir.cleanup()
+
+    def test_norwegian_and_english_target_resolution(self) -> None:
+        q1 = resolve_search_target("Finn mobilen")
+        self.assertEqual(q1.coco_label, "cell phone")
+
+        q2 = resolve_search_target("Hvor er katten?")
+        self.assertEqual(q2.coco_label, "cat")
+
+        q3 = resolve_search_target("Finn Erik")
+        self.assertEqual(q3.identity_name, "Erik")
+        self.assertEqual(q3.coco_label, "person")
+
+    def test_voice_command_parser(self) -> None:
+        self.assertEqual(parse_voice_command("unavailable")[0], "ignore")
+        self.assertEqual(parse_voice_command("Stopp bilen")[0], "stop")
+        self.assertEqual(parse_voice_command("Patruljer leiligheten")[0], "patrol_all")
+        self.assertEqual(parse_voice_command("Sjekk kjøkkenet"), ("patrol_room", {"room": "Kitchen"}))
+        self.assertEqual(parse_voice_command("Finn fjernkontrollen"), ("search_and_find", {"target": "fjernkontrollen"}))
+        self.assertEqual(parse_voice_command("Følg meg")[0], "follow_person")
+
+    def test_frigate_mqtt_parsing(self) -> None:
+        # 1. Frigate 0.16+ real-time face recognition update
+        face_payload = json.dumps({
+            "type": "face",
+            "id": "evt1",
+            "camera": "picarx",
+            "name": "Erik",
+            "score": 0.94,
+        })
+        parsed = parse_frigate_mqtt_message("frigate/tracked_object_update", face_payload)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["identity"], "Erik")
+        self.assertEqual(parsed["label"], "person")
+
+        # 2. Frigate events with sub_label
+        evt_payload = json.dumps({
+            "after": {
+                "id": "evt2",
+                "camera": "picarx",
+                "label": "person",
+                "top_score": 0.91,
+                "sub_label": ["Anna", 0.89],
+            }
+        })
+        parsed2 = parse_frigate_mqtt_message("frigate/events", evt_payload)
+        self.assertIsNotNone(parsed2)
+        assert parsed2 is not None
+        self.assertEqual(parsed2["identity"], "Anna")
+
+        # 3. Ignore other cameras
+        other_cam = json.dumps({"after": {"camera": "front_door", "label": "person"}})
+        self.assertIsNone(parse_frigate_mqtt_message("frigate/events", other_cam))
+
+    def test_ha_discovery_and_frigate_face_search(self) -> None:
+        mock_mqtt = MockMqttClient()
+        bridge = HomeAssistantMqttBridge(self.cfg, self.engine, mqtt_client=mock_mqtt)
+        bridge.start()
+
+        # Verify HA discovery topics include Goomba's 5 patrol rooms
+        room_cfg = [
+            json.loads(p)
+            for t, p, _ in mock_mqtt.published
+            if t == "homeassistant/select/picarx_target_room/config"
+        ]
+        self.assertEqual(len(room_cfg), 1)
+        self.assertEqual(
+            set(room_cfg[0]["options"]),
+            {"Living Room", "Hallway", "Kitchen", "Master Bedroom", "Secondary Bedroom"},
+        )
+
+        # Simulate Frigate recognizing "Erik" on the picarx camera stream
+        bridge.handle_message(
+            "frigate/tracked_object_update",
+            json.dumps({"type": "face", "id": "e1", "camera": "picarx", "name": "Erik", "score": 0.95}),
+        )
+
+        # Now trigger search via Norwegian STT
+        bridge.handle_message("picarx/stt", "Finn Erik")
+        time.sleep(0.25)
+
+        found_events = [json.loads(p) for t, p, _ in mock_mqtt.published if t == "picarx/event/found"]
+        self.assertTrue(found_events, "Expected picarx/event/found to be published when Erik is matched via Frigate")
+        self.assertEqual(found_events[0]["identity"], "Erik")
+        self.assertEqual(found_events[0]["source"], "frigate")
+
+    def test_imx500_object_search(self) -> None:
+        mock_mqtt = MockMqttClient()
+        bridge = HomeAssistantMqttBridge(self.cfg, self.engine, mqtt_client=mock_mqtt)
+        bridge.start()
+
+        self.vision.inject_simulated_state(
+            detections=[Detection(label="cell phone", confidence=0.88, x=200, y=200, width=40, height=70)]
+        )
+        bridge.handle_message("picarx/cmd/search_target", "mobil")
+        time.sleep(0.25)
+
+        found_events = [json.loads(p) for t, p, _ in mock_mqtt.published if t == "picarx/event/found"]
+        self.assertTrue(found_events)
+        self.assertEqual(found_events[0]["label"], "cell phone")
+        self.assertEqual(found_events[0]["source"], "imx500")
+
+
+if __name__ == "__main__":
+    unittest.main()

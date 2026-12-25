@@ -4,9 +4,10 @@ Description=picarx service
 After=multi-user.target
 
 [Service]
-Type=forking
+Type=simple
 WorkingDirectory=/home/pi/picar-x/
-ExecStart=python3 /home/pi/picar-x/examples/minecart_plus.py &&
+ExecStart=/usr/bin/python3 /home/pi/picar-x/example/6.line_tracking.py
+Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target

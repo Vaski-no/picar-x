@@ -11,3 +11,8 @@ test/scene/*
 backups/*
 **secret*
 .claude/
+__pycache__/
+*.pyc
+.env
+picarx_patrol/.env
+data/

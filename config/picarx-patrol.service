@@ -1,0 +1,15 @@
+[Unit]
+Description=PiCar-X IMX500 Home Patrol & Search-and-Find
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/picar-x
+ExecStart=/usr/bin/python3 -m picarx_patrol.main --env /home/pi/picar-x/picarx_patrol/.env
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

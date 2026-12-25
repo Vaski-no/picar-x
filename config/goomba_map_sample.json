@@ -1,0 +1,28 @@
+{
+  "entity_id": "camera.goomba_map",
+  "attributes": {
+    "calibration_points": [
+      {"vacuum": {"x": 0, "y": 0}, "map": {"x": 662, "y": 509}},
+      {"vacuum": {"x": 1000, "y": 0}, "map": {"x": 742, "y": 509}},
+      {"vacuum": {"x": 0, "y": 1000}, "map": {"x": 662, "y": 429}}
+    ],
+    "charger_position": "(492, 486, a = 179)",
+    "vacuum_position": "(492, 486, a = 179)",
+    "rooms": {
+      "1": {"x0": -5850, "y0": 2950, "x1": -100, "y1": 5700, "room_id": 1, "name": "Balcony", "order": 7, "floor_material": "Wood", "x": -3625, "y": 4625},
+      "2": {"x0": -7550, "y0": -450, "x1": -3700, "y1": 3050, "room_id": 2, "name": "Master Bedroom", "order": 2, "floor_material": "Wood", "x": -4825, "y": 1325},
+      "3": {"x0": -3650, "y0": -2850, "x1": 800, "y1": 3000, "room_id": 3, "name": "Living Room", "order": 3, "floor_material": "Wood", "x": -1475, "y": 125},
+      "4": {"x0": -6950, "y0": -2850, "x1": -4650, "y1": -1100, "room_id": 4, "name": "Kitchen", "order": 5, "floor_material": "Wood", "x": -5525, "y": -1975},
+      "5": {"x0": -4750, "y0": -4300, "x1": -2850, "y1": -350, "room_id": 5, "name": "Hallway", "order": 4, "floor_material": "Wood", "x": -4025, "y": -2375},
+      "6": {"x0": -2200, "y0": -6650, "x1": 800, "y1": -2800, "room_id": 6, "name": "Secondary Bedroom", "order": 1, "floor_material": "Wood", "x": -675, "y": -4925},
+      "7": {"x0": -6950, "y0": -4950, "x1": -4650, "y1": -3600, "room_id": 7, "name": "Bathroom", "order": 6, "floor_material": "Wood", "x": -5775, "y": -4125}
+    },
+    "no_go_areas": [
+      [-5822, 2910, -50, 2910, -50, 5673, -5822, 5673],
+      [-7494, -4893, -4704, -4893, -4704, -3201, -7494, -3201],
+      [-3410, -4886, -2910, -4886, -2910, -3523, -3410, -3523]
+    ],
+    "virtual_walls": [],
+    "impassable_thresholds": []
+  }
+}
