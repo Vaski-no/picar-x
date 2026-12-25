@@ -116,11 +116,15 @@ class SafetyNavigator:
         self.apartment_map = apartment_map
 
         self._lock = threading.Lock()
+        # robot_hat.I2C does not lock SMBus across threads; keep I2C and ultrasonic GPIO serialized separately
+        self._i2c_lock = threading.RLock()
+        self._ultrasonic_lock = threading.Lock()
         self._running = False
         self._safety_thread: Optional[threading.Thread] = None
         self._adc_poison_warned = False
 
         self.safety = SafetyStatus()
+        self._last_grayscale: List[float] = []
         self._pan_angle: float = 0.0
         self._tilt_angle: float = float(config.default_head_tilt)
         self._turn_toggle: int = 1
@@ -156,7 +160,8 @@ class SafetyNavigator:
         if self._running:
             return
         self._running = True
-        self.car.reset()
+        with self._i2c_lock:
+            self.car.reset()
         self.set_camera_pose(0.0, self.config.default_head_tilt)
         self._safety_thread = threading.Thread(
             target=self._safety_loop, name="picarx-safety", daemon=True
@@ -166,42 +171,50 @@ class SafetyNavigator:
     def stop(self) -> None:
         self._running = False
         if self._safety_thread and self._safety_thread.is_alive():
-            self._safety_thread.join(timeout=1.0)
+            self._safety_thread.join(timeout=1.5)
         with self._lock:
             self.safety.moving_forward = False
         # SunFounder 2.1.x added Picarx.close() to cleanly release ultrasonic GPIO pins
-        if hasattr(self.car, "close"):
-            self.car.close()
-        else:
-            self.car.reset()
+        with self._i2c_lock:
+            if hasattr(self.car, "close"):
+                self.car.close()
+            else:
+                self.car.reset()
 
     def poll_sensors_once(self) -> SafetyStatus:
         """Read ultrasonic + grayscale sensors once and enforce safety stop if needed."""
-        try:
-            raw_dist = float(self.car.get_distance())
-        except Exception:
-            raw_dist = -1.0
+        with self._ultrasonic_lock:
+            try:
+                raw_dist = float(self.car.get_distance())
+            except Exception:
+                raw_dist = -1.0
 
         adc_poisoned = False
-        try:
-            gs = self.car.get_grayscale_data()
-            if len(gs) == 3 and tuple(int(round(v)) for v in gs) == ADC_POISONED_VALUES:
-                adc_poisoned = True
+        gs: List[float] = []
+        with self._i2c_lock:
+            try:
+                gs = list(self.car.get_grayscale_data())
+                if len(gs) == 3 and tuple(int(round(v)) for v in gs) == ADC_POISONED_VALUES:
+                    adc_poisoned = True
+                    cliff = False
+                    if not self._adc_poison_warned:
+                        self._adc_poison_warned = True
+                        logger.warning(
+                            "Detected poisoned Robot HAT grayscale ADC values %s; ignoring cliff check until MCU reset.",
+                            gs,
+                        )
+                elif self.config.enable_cliff_guard:
+                    cliff = bool(self.car.get_cliff_status(gs))
+                else:
+                    cliff = False
+            except Exception:
                 cliff = False
-                if not self._adc_poison_warned:
-                    self._adc_poison_warned = True
-                    logger.warning(
-                        "Detected poisoned Robot HAT grayscale ADC values %s; ignoring cliff check until MCU reset.",
-                        gs,
-                    )
-            else:
-                cliff = bool(self.car.get_cliff_status(gs))
-        except Exception:
-            cliff = False
 
         with self._lock:
             if raw_dist > 0:
                 self.safety.distance_cm = raw_dist
+            if gs:
+                self._last_grayscale = gs
             self.safety.adc_poisoned = adc_poisoned
             self.safety.cliff_detected = cliff
             self.safety.obstacle_blocked = (
@@ -215,25 +228,39 @@ class SafetyNavigator:
 
         if should_halt:
             logger.warning(
-                "Safety reflex triggered! distance=%.1f cm cliff=%s -> emergency stop",
+                "Safety reflex triggered! distance=%.1f cm cliff=%s grayscale=%s -> emergency stop",
                 self.safety.distance_cm,
                 cliff,
+                gs,
             )
-            self.car.stop()
-            if cliff:
-                # Brief pull-back from stair/drop edge
-                self.car.set_dir_servo_angle(0)
-                self.car.backward(self.config.reverse_speed)
-                time.sleep(0.25)
+            with self._i2c_lock:
                 self.car.stop()
+                if cliff:
+                    # Brief pull-back from stair/drop edge
+                    self.car.set_dir_servo_angle(0)
+                    self.car.backward(self.config.reverse_speed)
+            if cliff:
+                time.sleep(0.25)
+                with self._i2c_lock:
+                    self.car.stop()
 
         return self.get_safety_status()
 
     def _safety_loop(self) -> None:
-        period = 1.0 / max(2.0, self.config.safety_poll_hz)
+        active_period = 1.0 / max(2.0, self.config.safety_poll_hz)
+        idle_period = 1.0
         while self._running:
             self.poll_sensors_once()
-            time.sleep(period)
+            with self._lock:
+                moving = self.safety.moving_forward
+            # Poll fast only while moving; keep idle I2C traffic gentle for Robot HAT STM32 stability
+            sleep_for = active_period if moving else idle_period
+            end_t = time.monotonic() + sleep_for
+            while self._running and time.monotonic() < end_t:
+                with self._lock:
+                    if not moving and self.safety.moving_forward:
+                        break
+                time.sleep(min(0.05, max(0.0, end_t - time.monotonic())))
 
     def get_safety_status(self) -> SafetyStatus:
         with self._lock:
@@ -248,15 +275,17 @@ class SafetyNavigator:
     def emergency_stop(self) -> None:
         with self._lock:
             self.safety.moving_forward = False
-        self.car.stop()
+        with self._i2c_lock:
+            self.car.stop()
 
     def set_camera_pose(self, pan_deg: float, tilt_deg: float) -> None:
         pan = max(-90.0, min(90.0, float(pan_deg)))
         tilt = max(-35.0, min(65.0, float(tilt_deg)))
         self._pan_angle = pan
         self._tilt_angle = tilt
-        self.car.set_cam_pan_angle(pan)
-        self.car.set_cam_tilt_angle(tilt)
+        with self._i2c_lock:
+            self.car.set_cam_pan_angle(pan)
+            self.car.set_cam_tilt_angle(tilt)
 
     def on_apriltag_observed(self, tag: TagObservation) -> Optional[str]:
         """Snap PiCar-X's pose/room onto Goomba's Dreame map when a known AprilTag is seen."""
@@ -285,13 +314,22 @@ class SafetyNavigator:
         """Drive forward safely; returns False if stopped early by obstacle/cliff/cancel."""
         status = self.poll_sensors_once()
         if status.obstacle_blocked or status.cliff_detected:
+            logger.info(
+                "safe_forward blocked before moving: distance=%.1f cm obstacle=%s cliff=%s grayscale=%s",
+                status.distance_cm,
+                status.obstacle_blocked,
+                status.cliff_detected,
+                self._last_grayscale,
+            )
             return False
 
         spd = speed if speed is not None else self.config.cruise_speed
-        self.car.set_dir_servo_angle(steer_angle)
-        with self._lock:
-            self.safety.moving_forward = True
-        self.car.forward(spd)
+        logger.info("Driving forward (speed=%d, steer=%.1f, duration=%.2fs, dist=%.1f cm)", spd, steer_angle, duration_s, status.distance_cm)
+        with self._i2c_lock:
+            self.car.set_dir_servo_angle(steer_angle)
+            with self._lock:
+                self.safety.moving_forward = True
+            self.car.forward(spd)
 
         deadline = time.time() + max(0.0, duration_s)
         completed = True
@@ -308,8 +346,9 @@ class SafetyNavigator:
         finally:
             with self._lock:
                 self.safety.moving_forward = False
-            self.car.stop()
-            self.car.set_dir_servo_angle(0)
+            with self._i2c_lock:
+                self.car.stop()
+                self.car.set_dir_servo_angle(0)
         return completed
 
     def safe_backward(
@@ -320,10 +359,12 @@ class SafetyNavigator:
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
         spd = speed if speed is not None else self.config.reverse_speed
-        self.car.set_dir_servo_angle(steer_angle)
+        logger.info("Driving backward (speed=%d, steer=%.1f, duration=%.2fs)", spd, steer_angle, duration_s)
         with self._lock:
             self.safety.moving_forward = False
-        self.car.backward(spd)
+        with self._i2c_lock:
+            self.car.set_dir_servo_angle(steer_angle)
+            self.car.backward(spd)
         deadline = time.time() + max(0.0, duration_s)
         try:
             while time.time() < deadline:
@@ -331,8 +372,9 @@ class SafetyNavigator:
                     break
                 time.sleep(0.05)
         finally:
-            self.car.stop()
-            self.car.set_dir_servo_angle(0)
+            with self._i2c_lock:
+                self.car.stop()
+                self.car.set_dir_servo_angle(0)
 
     def k_turn_escape(
         self,
@@ -368,6 +410,7 @@ class SafetyNavigator:
         """
         tilt = float(tilt_angle if tilt_angle is not None else self.config.default_head_tilt)
         wait = float(pause_s if pause_s is not None else self.config.patrol_sweep_pause_s)
+        logger.info("Sweeping camera (pan=%s, tilt=%.0f)", list(pan_angles), tilt)
         self.emergency_stop()
         found_early = False
         for pan in pan_angles:
@@ -413,7 +456,8 @@ class SafetyNavigator:
             return
 
         steer = max(-28.0, min(28.0, new_pan * 0.6))
-        self.car.set_dir_servo_angle(steer)
-        with self._lock:
-            self.safety.moving_forward = True
-        self.car.forward(self.config.turn_speed)
+        with self._i2c_lock:
+            self.car.set_dir_servo_angle(steer)
+            with self._lock:
+                self.safety.moving_forward = True
+            self.car.forward(self.config.turn_speed)

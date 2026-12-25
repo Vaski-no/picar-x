@@ -124,7 +124,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     def _handle_sig(_signum: int, _frame: object) -> None:
         nonlocal stop_requested
+        if stop_requested:
+            logger.warning("Second interrupt received; forcing immediate exit.")
+            try:
+                navigator.emergency_stop()
+            except Exception:
+                pass
+            import os
+
+            os._exit(130)
         stop_requested = True
+        logger.info("Interrupt received; shutting down (press Ctrl+C again to force exit)...")
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
@@ -139,14 +149,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         logger.info("PiCar-X Patrol running (mode=%s, stream=http://<pi-ip>:%d/mjpg)", engine.mode, config.stream_port)
         while not stop_requested:
-            time.sleep(0.5)
+            time.sleep(0.25)
     finally:
         logger.info("Shutting down PiCar-X Patrol...")
         engine.stop_active_task()
+        navigator.stop()
         if bridge:
             bridge.stop()
         vision.stop()
-        navigator.stop()
+        logger.info("PiCar-X Patrol stopped cleanly.")
     return 0
 
 

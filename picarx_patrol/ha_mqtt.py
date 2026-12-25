@@ -473,20 +473,25 @@ class HomeAssistantMqttBridge:
 
         # 3. HA MQTT Discovery control commands
         if topic == f"{pfx}/cmd/mode":
+            logger.info("MQTT command %s = %s", topic, payload_str)
             try:
                 self.engine.set_mode(payload_str)
             except ValueError as exc:
                 logger.warning("Invalid mode via MQTT: %s", exc)
         elif topic == f"{pfx}/cmd/target_room":
+            logger.info("MQTT command %s = %s", topic, payload_str)
             self.engine.set_target_room(payload_str)
         elif topic == f"{pfx}/cmd/search_target":
+            logger.info("MQTT command %s = %s", topic, payload_str)
             self.engine.set_search_target(payload_str)
             # Automatically start search if a non-empty target is entered in HA
             if payload_str.strip():
                 self.engine.set_mode("search_and_find", search_target=payload_str)
         elif topic == f"{pfx}/cmd/stop":
+            logger.info("MQTT command %s = %s", topic, payload_str)
             self.engine.stop_active_task()
         elif topic == f"{pfx}/cmd/sync_map" and self.on_sync_map:
+            logger.info("MQTT command %s = %s", topic, payload_str)
             self.on_sync_map()
 
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:

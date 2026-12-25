@@ -485,18 +485,36 @@ class VisionService:
     def stop(self) -> None:
         self._running = False
         if self._http_server:
-            self._http_server.shutdown()
-            self._http_server.server_close()
+            srv = self._http_server
             self._http_server = None
+            # Run shutdown() on a daemon thread with bounded wait so persistent MJPEG clients
+            # (e.g. Frigate) cannot stall Ctrl+C shutdown.
+            t_srv = threading.Thread(target=srv.shutdown, name="vision-http-stop", daemon=True)
+            t_srv.start()
+            t_srv.join(timeout=1.5)
+            try:
+                srv.server_close()
+            except Exception:
+                pass
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
         if self._picam2 is not None:
-            try:
-                self._picam2.stop()
-                self._picam2.close()
-            except Exception:
-                pass
+            cam = self._picam2
             self._picam2 = None
+
+            def _close_cam() -> None:
+                try:
+                    cam.stop()
+                except Exception:
+                    pass
+                try:
+                    cam.close()
+                except Exception:
+                    pass
+
+            t_cam = threading.Thread(target=_close_cam, name="vision-cam-stop", daemon=True)
+            t_cam.start()
+            t_cam.join(timeout=3.0)
 
     def _detect_apriltags(self, frame_bgr: Any) -> List[TagObservation]:
         if self._aruco_detector is None:
@@ -637,6 +655,10 @@ class VisionService:
                 path = self.path.split("?")[0]
                 if path in ("/mjpg", "/mjpg_annotated"):
                     annotated = path == "/mjpg_annotated"
+                    try:
+                        self.connection.settimeout(2.0)
+                    except Exception:
+                        pass
                     self.send_response(200)
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -654,7 +676,7 @@ class VisionService:
                                     + b"\r\n"
                                 )
                             time.sleep(interval)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                         pass
                     return
 

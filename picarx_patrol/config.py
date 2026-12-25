@@ -99,7 +99,8 @@ class PatrolConfig:
     reverse_speed: int = 22
     safe_distance_cm: float = 40.0
     stop_distance_cm: float = 24.0
-    safety_poll_hz: float = 20.0
+    safety_poll_hz: float = 10.0
+    enable_cliff_guard: bool = True
     default_head_tilt: int = 12
     patrol_sweep_pause_s: float = 0.7
 
@@ -154,7 +155,8 @@ class PatrolConfig:
             reverse_speed=_env_int("REVERSE_SPEED", 22),
             safe_distance_cm=_env_float("SAFE_DISTANCE_CM", 40.0),
             stop_distance_cm=_env_float("STOP_DISTANCE_CM", 24.0),
-            safety_poll_hz=_env_float("SAFETY_POLL_HZ", 20.0),
+            safety_poll_hz=_env_float("SAFETY_POLL_HZ", 10.0),
+            enable_cliff_guard=_env_bool("ENABLE_CLIFF_GUARD", True),
             default_head_tilt=_env_int("DEFAULT_HEAD_TILT", 12),
             patrol_sweep_pause_s=_env_float("PATROL_SWEEP_PAUSE_S", 0.7),
             enable_tts=_env_bool("ENABLE_TTS", False),
