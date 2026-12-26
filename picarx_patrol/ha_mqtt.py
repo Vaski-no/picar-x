@@ -11,12 +11,94 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.request
 
 from .config import PatrolConfig
 from .patrol import PatrolEngine, Sighting
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_ha_service(service: str) -> Optional[Tuple[str, str]]:
+    cleaned = service.strip().strip("/")
+    if not cleaned:
+        return None
+    if "/" in cleaned:
+        domain, _, name = cleaned.partition("/")
+    elif "." in cleaned:
+        domain, _, name = cleaned.partition(".")
+    else:
+        return None
+    domain, name = domain.strip(), name.strip()
+    return (domain, name) if domain and name else None
+
+
+def send_ha_notification(
+    ha_url: str,
+    ha_token: str,
+    service: str,
+    title: str,
+    message: str,
+    notification_id: Optional[str] = None,
+    timeout_s: float = 8.0,
+) -> bool:
+    """Invoke a Home Assistant notification service via the REST API."""
+    if not ha_url or not ha_token:
+        return False
+    parsed = _normalize_ha_service(service)
+    if not parsed:
+        logger.warning("Invalid Home Assistant notify service '%s' (expected domain/service)", service)
+        return False
+    domain, name = parsed
+    payload: Dict[str, Any] = {"title": title, "message": message}
+    if domain == "persistent_notification" and notification_id:
+        payload["notification_id"] = notification_id
+
+    url = f"{ha_url.rstrip('/')}/api/services/{domain}/{name}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {ha_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        logger.warning("Home Assistant notification '%s/%s' failed: %s", domain, name, exc)
+        return False
+
+
+def dismiss_ha_notification(
+    ha_url: str,
+    ha_token: str,
+    notification_id: str,
+    timeout_s: float = 8.0,
+) -> bool:
+    """Dismiss an active Home Assistant persistent notification."""
+    if not ha_url or not ha_token or not notification_id:
+        return False
+    url = f"{ha_url.rstrip('/')}/api/services/persistent_notification/dismiss"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"notification_id": notification_id}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {ha_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        logger.debug("Dismiss HA persistent notification '%s' failed: %s", notification_id, exc)
+        return False
 
 # Norwegian room synonyms mapped to your Dreame X60 Ultra room names
 NORWEGIAN_ROOM_ALIASES: Dict[str, str] = {
@@ -157,17 +239,20 @@ class HomeAssistantMqttBridge:
         engine: PatrolEngine,
         on_sync_map: Optional[Callable[[], None]] = None,
         mqtt_client: Optional[Any] = None,
+        ha_notifier: Optional[Callable[[str, str, str, Optional[str]], bool]] = None,
     ):
         self.config = config
         self.engine = engine
         self.on_sync_map = on_sync_map
         self._client = mqtt_client
+        self._ha_notifier = ha_notifier
         self._connected = False
 
         # Hook engine callbacks
         self.engine.on_status_change = self.publish_status
         self.engine.on_sighting = self.publish_sighting
         self.engine.on_search_found = self.publish_search_found
+        self.engine.on_low_battery = self.publish_low_battery_alert
 
     def _device_info(self) -> Dict[str, Any]:
         return {
@@ -325,6 +410,19 @@ class HomeAssistantMqttBridge:
                 },
             ),
             (
+                f"{ha}/binary_sensor/{pfx}_low_battery/config",
+                {
+                    "name": "Low Battery",
+                    "unique_id": f"{pfx}_low_battery",
+                    "state_topic": f"{pfx}/state/low_battery",
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
+                    "device_class": "battery",
+                    "availability_topic": avail,
+                    "device": dev,
+                },
+            ),
+            (
                 f"{ha}/camera/{pfx}_patrol_map/config",
                 {
                     "name": "Patrol Map Overlay",
@@ -423,11 +521,51 @@ class HomeAssistantMqttBridge:
         self._publish(f"{pfx}/state/search_target", status["search_target"], retain=True)
         self._publish(f"{pfx}/state/distance_cm", str(status["distance_cm"]))
         self._publish(f"{pfx}/state/obstacle", "ON" if status["obstacle_blocked"] else "OFF")
+        self._publish(f"{pfx}/state/low_battery", "ON" if status.get("low_battery") else "OFF", retain=True)
         if status.get("battery_percent") is not None:
             self._publish(f"{pfx}/state/battery_pct", str(status["battery_percent"]), retain=True)
         if status.get("battery_voltage") is not None:
             self._publish(f"{pfx}/state/battery_v", f"{float(status['battery_voltage']):.2f}", retain=True)
         self._publish(f"{pfx}/state/json", status)
+
+    def publish_low_battery_alert(self, alert: Dict[str, Any]) -> None:
+        """Publish low-battery MQTT event and send/dismiss Home Assistant notifications."""
+        pfx = self.config.mqtt_prefix
+        self._publish(f"{pfx}/event/low_battery", alert)
+
+        notif_id = f"{pfx}_low_battery"
+        level = alert.get("level", "low")
+        services = [s.strip() for s in self.config.ha_notify_service.split(",") if s.strip()]
+        if not services:
+            return
+
+        def _dispatch() -> None:
+            if level == "recovered":
+                if self._ha_notifier is not None:
+                    self._ha_notifier("persistent_notification/dismiss", "", "", notif_id)
+                elif self.config.ha_token and not self.config.simulate:
+                    dismiss_ha_notification(self.config.ha_url, self.config.ha_token, notif_id)
+                return
+
+            title = str(alert.get("title", "PiCar-X Low Battery"))
+            message = str(alert.get("message", "PiCar-X battery is low."))
+            for svc in services:
+                if self._ha_notifier is not None:
+                    self._ha_notifier(svc, title, message, notif_id)
+                elif self.config.ha_token and not self.config.simulate:
+                    send_ha_notification(
+                        self.config.ha_url,
+                        self.config.ha_token,
+                        svc,
+                        title,
+                        message,
+                        notification_id=notif_id,
+                    )
+
+        if self._ha_notifier is not None:
+            _dispatch()
+        else:
+            threading.Thread(target=_dispatch, name="picarx-ha-notify", daemon=True).start()
 
     def publish_patrol_map(self) -> None:
         try:

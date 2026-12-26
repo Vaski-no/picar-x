@@ -307,6 +307,11 @@ class PatrolEngine:
         self.on_status_change: Optional[Callable[[Dict[str, Any]], None]] = None
         self.on_sighting: Optional[Callable[[Sighting], None]] = None
         self.on_search_found: Optional[Callable[[Sighting, bytes], None]] = None
+        self.on_low_battery: Optional[Callable[[Dict[str, Any]], None]] = None
+
+        # Low-battery hysteresis flags (avoid notification spam on borderline voltage)
+        self._low_battery_active: bool = False
+        self._critical_battery_active: bool = False
 
         # Optional SunFounder 2.1.x local offline TTS (Piper / Espeak)
         self._tts: Any = self._init_tts()
@@ -373,9 +378,89 @@ class PatrolEngine:
                 "cliff_detected": safety.cliff_detected,
                 "battery_voltage": safety.battery_voltage,
                 "battery_percent": safety.battery_percent,
+                "low_battery": self._low_battery_active,
                 "vision_backend": self.vision.backend_mode,
                 "pose": self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
             }
+
+    def check_battery_alerts(self) -> Optional[Dict[str, Any]]:
+        """Check 2S battery level with hysteresis; notify HA at <=20% and halt patrol at <=10%."""
+        safety = self.navigator.get_safety_status()
+        pct = safety.battery_percent
+        volts = safety.battery_voltage
+        if pct is None:
+            return None
+
+        low_thr = self.config.battery_low_percent
+        crit_thr = min(low_thr, self.config.battery_critical_percent)
+        alert: Optional[Dict[str, Any]] = None
+        should_halt_patrol = False
+
+        with self._lock:
+            if pct <= crit_thr and not self._critical_battery_active:
+                self._critical_battery_active = True
+                self._low_battery_active = True
+                should_halt_patrol = self._mode != "idle"
+                v_str = f"{volts:.2f} V" if volts is not None else "unknown V"
+                alert = {
+                    "level": "critical",
+                    "battery_percent": pct,
+                    "battery_voltage": volts,
+                    "title": f"PiCar-X Critical Battery ({pct}%)",
+                    "message": (
+                        f"PiCar-X battery is critically low at {pct}% ({v_str}). "
+                        "Patrol stopped automatically to protect the 18650 batteries — please recharge."
+                    ),
+                    "timestamp": round(time.time(), 1),
+                }
+            elif pct <= low_thr and not self._low_battery_active:
+                self._low_battery_active = True
+                v_str = f"{volts:.2f} V" if volts is not None else "unknown V"
+                alert = {
+                    "level": "low",
+                    "battery_percent": pct,
+                    "battery_voltage": volts,
+                    "title": f"PiCar-X Low Battery ({pct}%)",
+                    "message": (
+                        f"PiCar-X battery is low at {pct}% ({v_str}). "
+                        "Please recharge the 18650 battery pack soon."
+                    ),
+                    "timestamp": round(time.time(), 1),
+                }
+            elif self._low_battery_active and pct >= (low_thr + 5):
+                self._low_battery_active = False
+                self._critical_battery_active = False
+                alert = {
+                    "level": "recovered",
+                    "battery_percent": pct,
+                    "battery_voltage": volts,
+                    "title": f"PiCar-X Battery Recharged ({pct}%)",
+                    "message": f"PiCar-X battery recovered to {pct}%.",
+                    "timestamp": round(time.time(), 1),
+                }
+
+        if should_halt_patrol:
+            logger.warning(
+                "Battery critically low (%d%%, %s V); stopping active patrol.",
+                pct,
+                volts,
+            )
+            self.stop_active_task()
+
+        if alert:
+            if alert["level"] in ("low", "critical"):
+                logger.warning("%s — %s", alert["title"], alert["message"])
+                self._speak_async(f"Battery low, {pct} percent.")
+            else:
+                logger.info("%s", alert["title"])
+            if self.on_low_battery:
+                try:
+                    self.on_low_battery(alert)
+                except Exception as exc:
+                    logger.debug("Low battery callback error: %s", exc)
+            self._emit_status()
+
+        return alert
 
     def _emit_status(self) -> None:
         if self.on_status_change:

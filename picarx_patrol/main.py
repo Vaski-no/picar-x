@@ -144,6 +144,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         vision.start(start_http=True)
         if bridge:
             bridge.start()
+        engine.check_battery_alerts()
         if args.mode != "idle":
             engine.set_mode(args.mode, target_room=args.room, search_target=args.target)
 
@@ -151,9 +152,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         last_telemetry_push = time.monotonic()
         while not stop_requested:
             time.sleep(0.25)
-            if bridge and (time.monotonic() - last_telemetry_push) >= 15.0:
+            if (time.monotonic() - last_telemetry_push) >= 15.0:
                 last_telemetry_push = time.monotonic()
-                bridge.publish_status(engine.get_status())
+                engine.check_battery_alerts()
+                if bridge:
+                    bridge.publish_status(engine.get_status())
     finally:
         logger.info("Shutting down PiCar-X Patrol...")
         engine.stop_active_task()

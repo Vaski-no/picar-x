@@ -1,0 +1,30 @@
+# Optional Home Assistant automation for mobile push notifications on PiCar-X low battery.
+#
+# Note: PiCar-X already sends a built-in Home Assistant persistent notification at <=20%
+# (and stops patrol at <=10%) automatically via HA_TOKEN.
+#
+# To also get a push notification on your phone (Home Assistant Companion App):
+#   Option A (easiest): Add your phone's notify service to HA_NOTIFY_SERVICE in picarx_patrol/.env:
+#       HA_NOTIFY_SERVICE=persistent_notification/create,notify/mobile_app_your_phone
+#   Option B: Paste the automation below into Home Assistant
+#       (Settings -> Automations & scenes -> Create automation -> Edit in YAML)
+#       and replace `notify.mobile_app_your_phone` with your phone's notify action.
+
+alias: PiCar-X Low Battery Push Notification
+description: Notify phone when PiCar-X 2S battery drops to 20% or below
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.picar_x_patrol_low_battery
+    to: "on"
+conditions: []
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "PiCar-X Low Battery ({{ states('sensor.picar_x_patrol_battery') }}%)"
+      message: >-
+        PiCar-X battery is at {{ states('sensor.picar_x_patrol_battery') }}%
+        ({{ states('sensor.picar_x_patrol_battery_voltage') }} V).
+        Please recharge the 18650 batteries.
+      data:
+        tag: picarx-low-battery
+mode: single

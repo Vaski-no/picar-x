@@ -220,6 +220,66 @@ class TestPatrolAndMqtt(unittest.TestCase):
         self.assertEqual(pct_msgs[-1], "65")
         self.assertEqual(v_msgs[-1], "7.70")
 
+        low_cfg = [
+            json.loads(p)
+            for t, p, _ in mock_mqtt.published
+            if t == "homeassistant/binary_sensor/picarx_low_battery/config"
+        ]
+        self.assertEqual(len(low_cfg), 1)
+        self.assertEqual(low_cfg[0]["device_class"], "battery")
+
+    def test_low_battery_notification_hysteresis_and_critical_stop(self) -> None:
+        self.cfg.ha_notify_service = "persistent_notification/create,notify.mobile_app_phone"
+        mock_mqtt = MockMqttClient()
+        sent = []
+
+        def fake_notify(svc, title, msg, notif_id):
+            sent.append((svc, title, msg, notif_id))
+            return True
+
+        bridge = HomeAssistantMqttBridge(
+            self.cfg, self.engine, mqtt_client=mock_mqtt, ha_notifier=fake_notify
+        )
+        bridge.start()
+
+        # Drop to 20% (7.15 V) -> fires low battery notification once across both services
+        self.car.battery_voltage = 7.15
+        self.nav.read_battery_voltage()
+        alert1 = self.engine.check_battery_alerts()
+        self.assertIsNotNone(alert1)
+        assert alert1 is not None
+        self.assertEqual(alert1["level"], "low")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][0], "persistent_notification/create")
+        self.assertEqual(sent[1][0], "notify.mobile_app_phone")
+
+        # Repeat check at 19% -> hysteresis suppresses duplicate notification
+        self.assertIsNone(self.engine.check_battery_alerts())
+        self.assertEqual(len(sent), 2)
+
+        # Drop to critical (~7% at 6.85 V) while patrolling -> triggers critical alert & stops patrol
+        self.engine._mode = "patrol_all"
+        self.nav._battery_samples.clear()
+        self.car.battery_voltage = 6.85
+        self.nav.read_battery_voltage()
+        alert2 = self.engine.check_battery_alerts()
+        self.assertIsNotNone(alert2)
+        assert alert2 is not None
+        self.assertEqual(alert2["level"], "critical")
+        self.assertEqual(self.engine.mode, "idle")
+        self.assertEqual(len(sent), 4)
+
+        # Recharge to 80% (7.92 V) -> clears low_battery and dismisses persistent notification
+        self.nav._battery_samples.clear()
+        self.car.battery_voltage = 7.92
+        self.nav.read_battery_voltage()
+        alert3 = self.engine.check_battery_alerts()
+        self.assertIsNotNone(alert3)
+        assert alert3 is not None
+        self.assertEqual(alert3["level"], "recovered")
+        self.assertEqual(sent[-1][0], "persistent_notification/dismiss")
+        self.assertFalse(self.engine.get_status()["low_battery"])
+
 
 if __name__ == "__main__":
     unittest.main()

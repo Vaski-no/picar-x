@@ -111,6 +111,11 @@ class PatrolConfig:
     patrol_max_legs: int = 8
     face_hold_seconds: float = 3.5
 
+    # Battery monitoring & Home Assistant low-battery notifications (2S 18650 pack)
+    battery_low_percent: int = 20
+    battery_critical_percent: int = 10
+    ha_notify_service: str = "persistent_notification/create"
+
     # Optional SunFounder 2.1.x local offline TTS (Piper / Espeak via picarx.tts)
     enable_tts: bool = False
     tts_engine: str = "piper"
@@ -173,6 +178,9 @@ class PatrolConfig:
             patrol_leg_duration_s=_env_float("PATROL_LEG_DURATION_S", 3.5),
             patrol_max_legs=_env_int("PATROL_MAX_LEGS", 8),
             face_hold_seconds=_env_float("FACE_HOLD_SECONDS", 3.5),
+            battery_low_percent=_env_int("BATTERY_LOW_PERCENT", 20),
+            battery_critical_percent=_env_int("BATTERY_CRITICAL_PERCENT", 10),
+            ha_notify_service=os.getenv("HA_NOTIFY_SERVICE", "persistent_notification/create").strip(),
             enable_tts=_env_bool("ENABLE_TTS", False),
             tts_engine=os.getenv("TTS_ENGINE", "piper"),
             tts_model=os.getenv("TTS_MODEL", "en_US-ryan-low"),
