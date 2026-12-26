@@ -587,9 +587,81 @@ class PatrolEngine:
                     self._mode = "idle"
             self._emit_status()
 
+    def _pick_person_and_face(self) -> Tuple[Optional[Detection], Optional[Detection]]:
+        """Return the largest recent IMX500 person and best matching face detection."""
+        dets = self.vision.get_latest_detections(max_age_s=1.2)
+        people = [d for d in dets if d.label.lower() == "person"]
+        person = max(people, key=lambda d: d.width * d.height) if people else None
+
+        faces = self.vision.get_latest_faces(max_age_s=1.2)
+        if not faces:
+            return (person, None)
+        if person is not None:
+            # Prefer a face centered inside the chosen person's box
+            inside = [
+                f
+                for f in faces
+                if person.x - 15 <= f.center[0] <= person.x + person.width + 15
+                and person.y - 15 <= f.center[1] <= person.y + person.height + 15
+            ]
+            if inside:
+                return (person, max(inside, key=lambda f: f.width * f.height))
+        return (person, max(faces, key=lambda f: f.width * f.height))
+
+    def _lock_onto_face(
+        self,
+        duration_s: float,
+        query: Optional[SearchQuery] = None,
+        stop_once_locked: bool = False,
+    ) -> Optional[Sighting]:
+        """Stop wheels and pan/tilt smoothly to lock onto a spotted person's face.
+
+        Gives Frigate+Coral a centered, steady face view for identity recognition and
+        ensures 'Last Found' snapshots capture the person's face instead of their torso.
+        """
+        self.navigator.emergency_stop()
+        deadline = time.time() + max(0.2, duration_s)
+        logged_lock = False
+        while time.time() < deadline and not self._cancel_event.is_set():
+            if query is not None:
+                hit = self._matches_query(query)
+                if hit:
+                    return hit
+            person, face = self._pick_person_and_face()
+            if person is not None or face is not None:
+                locked = self.navigator.lock_on_face_step(
+                    person_det=person,
+                    face_det=face,
+                    frame_width=self.vision.width,
+                    frame_height=self.vision.height,
+                    follow_drive=False,
+                    cancel_event=self._cancel_event,
+                )
+                if locked and not logged_lock:
+                    logged_lock = True
+                    logger.info("Face locked (pan=%.1f, tilt=%.1f)", self.navigator._pan_angle, self.navigator._tilt_angle)
+                if stop_once_locked and locked:
+                    break
+            time.sleep(0.15)
+        return self._matches_query(query) if query is not None else None
+
     def _run_patrol_rooms(self, rooms: List[Any]) -> None:
         max_legs = max(1, self.config.patrol_max_legs if len(rooms) > 1 else min(3, self.config.patrol_max_legs))
         leg_s = max(0.5, self.config.patrol_leg_duration_s)
+        last_face_lock_t = 0.0
+
+        def _patrol_step(_pan: float) -> bool:
+            nonlocal last_face_lock_t
+            self._log_imx500_observations()
+            now = time.time()
+            if now - last_face_lock_t >= 15.0:
+                person, face = self._pick_person_and_face()
+                if person is not None or face is not None:
+                    last_face_lock_t = now
+                    logger.info("Person spotted during patrol; panning/tilting to lock onto face...")
+                    self._lock_onto_face(duration_s=min(3.0, self.config.face_hold_seconds))
+            return False
+
         logger.info(
             "Starting roam patrol (current_room=%s, legs=%d, leg_duration=%.1fs; AprilTags update room automatically)",
             self.navigator.current_room,
@@ -604,13 +676,13 @@ class PatrolEngine:
 
             # Sweep before driving
             self.navigator.sweep_room(
-                on_step=lambda _pan: (self._log_imx500_observations(), False)[1],
+                on_step=_patrol_step,
                 cancel_event=self._cancel_event,
             )
             if self._cancel_event.is_set():
                 return
 
-            # Advance across open floor; if a real obstacle blocks us, K-turn into open space
+            # Advance across open floor; if a real obstacle or stall blocks us, K-turn into open space
             if not self.navigator.safe_forward(duration_s=leg_s, cancel_event=self._cancel_event):
                 if not self._cancel_event.is_set():
                     self.navigator.k_turn_escape(cancel_event=self._cancel_event)
@@ -618,33 +690,19 @@ class PatrolEngine:
         # Final 180-degree sweep at end of patrol
         if not self._cancel_event.is_set():
             self.navigator.sweep_room(
-                on_step=lambda _pan: (self._log_imx500_observations(), False)[1],
+                on_step=_patrol_step,
                 cancel_event=self._cancel_event,
             )
 
     def _hold_for_frigate_face_id(self, query: SearchQuery) -> Optional[Sighting]:
-        """Hold camera steady when IMX500 spots a person so Frigate+Coral can identify them by name."""
+        """Pan/tilt onto a spotted person's face and hold steady for Frigate+Coral face ID."""
         hold_s = max(0.2, self.config.face_hold_seconds)
         logger.info(
-            "Person spotted by IMX500 while searching for '%s'; holding %.1fs for Frigate face recognition...",
+            "Person spotted by IMX500 while searching for '%s'; locking onto face for %.1fs for Frigate face ID...",
             query.raw_text,
             hold_s,
         )
-        deadline = time.time() + hold_s
-        while time.time() < deadline and not self._cancel_event.is_set():
-            hit = self._matches_query(query)
-            if hit:
-                return hit
-            # Keep camera gently centered on the person so Frigate gets a clear face crop
-            dets = self.vision.get_latest_detections(max_age_s=1.0)
-            people = [d for d in dets if d.label.lower() == "person"]
-            if people:
-                target = max(people, key=lambda d: d.width * d.height)
-                self.navigator.track_detection_step(
-                    target, self.vision.width, self.vision.height, follow_drive=False
-                )
-            time.sleep(0.2)
-        return self._matches_query(query)
+        return self._lock_onto_face(duration_s=hold_s, query=query)
 
     def _run_search_and_find(self, query: SearchQuery) -> Optional[Sighting]:
         prior = self.sightings.lookup(query.identity_name or query.coco_label or query.raw_text)
@@ -664,12 +722,15 @@ class PatrolEngine:
             self._log_imx500_observations()
             hit = self._matches_query(query)
             if hit:
+                # If we found a person and they are visible right now, lock onto their face before snapping
+                if (hit.label.lower() == "person" or hit.identity) and any(self._pick_person_and_face()):
+                    self._lock_onto_face(duration_s=1.2, stop_once_locked=True)
                 found_sighting.append(hit)
                 return True
-            # If searching for a person's name and IMX500 sees *any* person, pause for Frigate Face ID!
+            # If searching for a person's name and IMX500 sees *any* person, lock onto their face for Frigate!
             if query.identity_name:
-                dets = self.vision.get_latest_detections(max_age_s=1.5)
-                if any(d.label.lower() == "person" for d in dets):
+                person, face = self._pick_person_and_face()
+                if person is not None or face is not None:
                     face_hit = self._hold_for_frigate_face_id(query)
                     if face_hit:
                         found_sighting.append(face_hit)
@@ -715,14 +776,16 @@ class PatrolEngine:
 
     def _run_follow_person(self) -> None:
         while not self._cancel_event.is_set():
-            dets = self.vision.get_latest_detections(max_age_s=1.0)
-            people = [d for d in dets if d.label.lower() == "person"]
-            if people:
-                # Track largest (closest) person
-                target = max(people, key=lambda d: d.width * d.height)
-                self.navigator.track_detection_step(
-                    target, self.vision.width, self.vision.height, follow_drive=True
+            person, face = self._pick_person_and_face()
+            if person is not None or face is not None:
+                self.navigator.lock_on_face_step(
+                    person_det=person,
+                    face_det=face,
+                    frame_width=self.vision.width,
+                    frame_height=self.vision.height,
+                    follow_drive=True,
+                    cancel_event=self._cancel_event,
                 )
             else:
                 self.navigator.emergency_stop()
-            time.sleep(0.08)
+            time.sleep(0.1)

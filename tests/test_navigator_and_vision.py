@@ -254,6 +254,33 @@ class TestNavigatorAndVision(unittest.TestCase):
         self.assertEqual(car.motor_speed_pins[0].values[-1], 35)
         self.assertEqual(car.motor_speed_pins[1].values[-1], 35)
 
+    def test_lock_on_face_step(self) -> None:
+        car = SimulatedCar(distance_cm=150.0)
+        nav = SafetyNavigator(car=car, config=self.cfg, apartment_map=self.apt)
+        initial_tilt = nav._tilt_angle
+
+        # 1. Standing person clipped at top of frame (no face detected yet) -> tilts UP
+        person_clipped = Detection(label="person", confidence=0.9, x=220, y=5, width=200, height=450)
+        locked = nav.lock_on_face_step(person_clipped, None, frame_width=640, frame_height=480)
+        self.assertFalse(locked)
+        self.assertGreater(nav._tilt_angle, initial_tilt)
+
+        # 2. Face detected upper-right -> pans right (+) and tilts up (+)
+        prev_pan, prev_tilt = nav._pan_angle, nav._tilt_angle
+        face_ur = Detection(label="face", confidence=0.9, x=460, y=60, width=80, height=80)
+        locked2 = nav.lock_on_face_step(person_clipped, face_ur, frame_width=640, frame_height=480)
+        self.assertFalse(locked2)
+        self.assertGreater(nav._pan_angle, prev_pan)
+        self.assertGreater(nav._tilt_angle, prev_tilt)
+
+        # 3. Centered face within deadzone -> locked=True and holds steady
+        face_center = Detection(label="face", confidence=0.9, x=280, y=200, width=80, height=80)
+        prev_pan, prev_tilt = nav._pan_angle, nav._tilt_angle
+        locked3 = nav.lock_on_face_step(person_clipped, face_center, frame_width=640, frame_height=480)
+        self.assertTrue(locked3)
+        self.assertEqual(nav._pan_angle, prev_pan)
+        self.assertEqual(nav._tilt_angle, prev_tilt)
+
 
 if __name__ == "__main__":
     unittest.main()

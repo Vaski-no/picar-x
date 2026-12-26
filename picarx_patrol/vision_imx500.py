@@ -279,11 +279,13 @@ class VisionService:
         self._active_model_path: str = ""
         self._aruco_detector: Any = None
         self._aruco_dict: Any = None
+        self._face_cascade: Any = None
         self._labels: Tuple[str, ...] = self._load_labels(labels_path)
 
         self._clean_jpeg: bytes = _make_placeholder_jpeg(width, height, "PiCar-X IMX500 Initializing...")
         self._annotated_jpeg: bytes = self._clean_jpeg
         self._detections: List[Detection] = []
+        self._faces: List[Detection] = []
         self._tags: List[TagObservation] = []
         self._map_png_provider: Optional[Callable[[], bytes]] = None
         self._tag_callbacks: List[Callable[[TagObservation], None]] = []
@@ -312,14 +314,17 @@ class VisionService:
         self,
         detections: Optional[Sequence[Detection]] = None,
         tags: Optional[Sequence[TagObservation]] = None,
+        faces: Optional[Sequence[Detection]] = None,
         label_text: str = "PiCar-X Simulated Feed",
     ) -> None:
-        """Inject detections/tags in simulation or unit tests."""
+        """Inject detections/tags/faces in simulation or unit tests."""
         with self._lock:
             if detections is not None:
                 self._detections = list(detections)
             if tags is not None:
                 self._tags = list(tags)
+            if faces is not None:
+                self._faces = list(faces)
             self._clean_jpeg = _make_placeholder_jpeg(self.width, self.height, label_text)
             self._annotated_jpeg = self._clean_jpeg
         for tag in tags or []:
@@ -330,6 +335,11 @@ class VisionService:
         now = time.time()
         with self._lock:
             return [d for d in self._detections if (now - d.timestamp) <= max_age_s]
+
+    def get_latest_faces(self, max_age_s: float = 2.0) -> List[Detection]:
+        now = time.time()
+        with self._lock:
+            return [f for f in self._faces if (now - f.timestamp) <= max_age_s]
 
     def get_latest_tags(self, max_age_s: float = 2.0) -> List[TagObservation]:
         now = time.time()
@@ -357,6 +367,29 @@ class VisionService:
                 self._aruco_detector = "legacy"
         except Exception as exc:
             logger.warning("Failed to initialize AprilTag detector: %s", exc)
+
+    def _init_face_detector(self) -> None:
+        """Load OpenCV Haar frontal face cascade (runs only inside IMX500 person crops)."""
+        try:
+            import cv2  # type: ignore
+
+            candidates: List[Path] = []
+            if hasattr(cv2, "data") and getattr(cv2.data, "haarcascades", None):
+                candidates.append(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
+            candidates.extend([
+                Path("/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml"),
+                Path("/usr/share/opencv/haarcascades/haarcascade_frontalface_default.xml"),
+            ])
+            for path in candidates:
+                if path.is_file():
+                    cascade = cv2.CascadeClassifier(str(path))
+                    if not cascade.empty():
+                        self._face_cascade = cascade
+                        logger.info("Face-lock Haar cascade loaded from %s", path)
+                        return
+            logger.debug("OpenCV Haar face cascade not found; face-lock will use upper-person head framing.")
+        except Exception as exc:
+            logger.debug("Face detector init skipped: %s", exc)
 
     def _init_camera(self) -> None:
         if self.simulate:
@@ -473,6 +506,7 @@ class VisionService:
             return
         self._running = True
         self._init_apriltag_detector()
+        self._init_face_detector()
         self._init_camera()
 
         if not self.simulate:
@@ -538,6 +572,51 @@ class VisionService:
             observations.append(TagObservation(tag_id=int(raw_id), center_x=cx, center_y=cy, pixel_size=side, timestamp=now))
         return observations
 
+    def _detect_faces_in_people(self, frame_bgr: Any, detections: Sequence[Detection]) -> List[Detection]:
+        """Run fast Haar face detection inside the upper region of IMX500 person boxes."""
+        if self._face_cascade is None:
+            return []
+        people = sorted(
+            (d for d in detections if d.label.lower() == "person" and d.width >= 30 and d.height >= 30),
+            key=lambda d: d.width * d.height,
+            reverse=True,
+        )[:3]
+        if not people:
+            return []
+
+        import cv2  # type: ignore
+
+        img_h, img_w = frame_bgr.shape[:2]
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        now = time.time()
+        faces: List[Detection] = []
+        for person in people:
+            pad_x = int(person.width * 0.1)
+            x0 = max(0, person.x - pad_x)
+            y0 = max(0, person.y - 10)
+            x1 = min(img_w, person.x + person.width + pad_x)
+            y1 = min(img_h, person.y + max(48, int(person.height * 0.65)))
+            if x1 - x0 < 28 or y1 - y0 < 28:
+                continue
+            crop = gray[y0:y1, x0:x1]
+            rects = self._face_cascade.detectMultiScale(
+                crop, scaleFactor=1.15, minNeighbors=4, minSize=(24, 24)
+            )
+            for fx, fy, fw, fh in rects:
+                faces.append(
+                    Detection(
+                        label="face",
+                        confidence=person.confidence,
+                        x=int(x0 + fx),
+                        y=int(y0 + fy),
+                        width=int(fw),
+                        height=int(fh),
+                        source="face_haar",
+                        timestamp=now,
+                    )
+                )
+        return faces
+
     def _capture_loop(self) -> None:  # pragma: no cover - requires Pi hardware
         import cv2  # type: ignore
 
@@ -585,6 +664,7 @@ class VisionService:
                             input_size=in_size,
                         )
 
+                faces = self._detect_faces_in_people(frame_bgr, detections)
                 tags = self._detect_apriltags(frame_bgr)
 
                 ok_clean, clean_buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
@@ -598,6 +678,17 @@ class VisionService:
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.5,
                         (0, 255, 160),
+                        1,
+                    )
+                for face in faces:
+                    cv2.rectangle(annotated, (face.x, face.y), (face.x + face.width, face.y + face.height), (255, 220, 0), 2)
+                    cv2.putText(
+                        annotated,
+                        "face",
+                        (face.x + 4, max(16, face.y - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (255, 230, 0),
                         1,
                     )
                 for tag in tags:
@@ -619,6 +710,7 @@ class VisionService:
                     if ok_ann:
                         self._annotated_jpeg = ann_buf.tobytes()
                     self._detections = detections
+                    self._faces = faces
                     self._tags = tags
                     self._last_error = ""
 
@@ -696,6 +788,7 @@ class VisionService:
                             "model": Path(service._active_model_path).name if service._active_model_path else None,
                             "error": service._last_error or None,
                             "detections": [d.to_dict() for d in service.get_latest_detections()],
+                            "faces": [f.to_dict() for f in service.get_latest_faces()],
                             "tags": [t.to_dict() for t in service.get_latest_tags()],
                         }
                     ).encode("utf-8")

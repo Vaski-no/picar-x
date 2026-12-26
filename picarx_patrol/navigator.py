@@ -641,3 +641,63 @@ class SafetyNavigator:
         with self._lock:
             self.safety.moving_forward = True
         self._drive_motors("forward", self.config.turn_speed, steer_angle=steer)
+
+    def lock_on_face_step(
+        self,
+        person_det: Optional[Detection],
+        face_det: Optional[Detection],
+        frame_width: int,
+        frame_height: int,
+        follow_drive: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """Pan and tilt smoothly to lock onto a person's face.
+
+        - When ``face_det`` is available, centers directly on the face with an anti-jitter deadzone.
+        - When only ``person_det`` is visible (common when looking up from floor level), aims at
+          the upper head region (~16% from top of the person box) and tilts upward if the top of
+          the person is clipped above the frame until the face enters view.
+
+        Returns True when a face is locked near center.
+        """
+        if face_det is None and person_det is None:
+            if follow_drive:
+                self.emergency_stop()
+            return False
+
+        using_face = face_det is not None
+        if face_det is not None:
+            tx, ty = face_det.center
+            deadzone = 0.08
+            extra_lift = 0.0
+        else:
+            assert person_det is not None
+            tx = person_det.x + person_det.width / 2.0
+            ty = person_det.y + person_det.height * 0.16
+            deadzone = 0.06
+            # If the top of the standing person is clipped at the top edge, lift camera upward
+            extra_lift = 7.0 if person_det.y <= 15 else 0.0
+
+        err_x = (tx - frame_width / 2.0) / max(1.0, frame_width / 2.0)
+        err_y = (ty - frame_height / 2.0) / max(1.0, frame_height / 2.0)
+
+        delta_pan = 0.0 if abs(err_x) < deadzone else max(-10.0, min(10.0, err_x * 12.0))
+        delta_tilt = 0.0 if (abs(err_y) < deadzone and extra_lift == 0.0) else max(-8.0, min(10.0, -err_y * 10.0 + extra_lift))
+
+        new_pan = max(-85.0, min(85.0, self._pan_angle + delta_pan))
+        new_tilt = max(-25.0, min(58.0, self._tilt_angle + delta_tilt))
+        if abs(new_pan - self._pan_angle) >= 0.5 or abs(new_tilt - self._tilt_angle) >= 0.5:
+            self.set_camera_pose(new_pan, new_tilt, smooth=True, cancel_event=cancel_event)
+
+        if follow_drive:
+            status = self.poll_sensors_once()
+            if status.cliff_detected or status.obstacle_blocked or status.distance_cm <= (self.config.safe_distance_cm + 20.0):
+                self.emergency_stop()
+            else:
+                steer = max(-28.0, min(28.0, new_pan * 0.6))
+                self.set_steer_angle(steer, smooth=True, cancel_event=cancel_event)
+                with self._lock:
+                    self.safety.moving_forward = True
+                self._drive_motors("forward", self.config.turn_speed, steer_angle=steer)
+
+        return using_face and abs(err_x) < 0.14 and abs(err_y) < 0.16
