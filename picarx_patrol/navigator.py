@@ -100,10 +100,11 @@ class SafetyStatus:
     cliff_detected: bool = False
     moving_forward: bool = False
     adc_poisoned: bool = False
+    stuck_detected: bool = False
 
 
 class SafetyNavigator:
-    """Wraps PiCar-X hardware with a 20 Hz obstacle/cliff guard and Ackermann primitives."""
+    """Wraps PiCar-X hardware with obstacle/cliff/stuck guards and smooth Ackermann primitives."""
 
     def __init__(
         self,
@@ -125,6 +126,7 @@ class SafetyNavigator:
 
         self.safety = SafetyStatus()
         self._last_grayscale: List[float] = []
+        self._steer_angle: float = 0.0
         self._pan_angle: float = 0.0
         self._tilt_angle: float = float(config.default_head_tilt)
         self._turn_toggle: int = 1
@@ -296,6 +298,7 @@ class SafetyNavigator:
                 cliff_detected=self.safety.cliff_detected,
                 moving_forward=self.safety.moving_forward,
                 adc_poisoned=self.safety.adc_poisoned,
+                stuck_detected=self.safety.stuck_detected,
             )
 
     def emergency_stop(self) -> None:
@@ -304,14 +307,78 @@ class SafetyNavigator:
         with self._i2c_lock:
             self.car.stop()
 
-    def set_camera_pose(self, pan_deg: float, tilt_deg: float) -> None:
-        pan = max(-90.0, min(90.0, float(pan_deg)))
-        tilt = max(-35.0, min(65.0, float(tilt_deg)))
-        self._pan_angle = pan
-        self._tilt_angle = tilt
+    def _effective_servo_delay(self) -> float:
+        if self.config.simulate:
+            return 0.0
+        return max(0.0, float(self.config.servo_step_delay_s))
+
+    def set_steer_angle(
+        self,
+        angle_deg: float,
+        smooth: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Steer front wheels smoothly toward ``angle_deg``."""
+        target = max(-30.0, min(30.0, float(angle_deg)))
+        step = max(0.5, float(self.config.servo_step_deg))
+        delay = self._effective_servo_delay() if smooth else 0.0
+
+        if not smooth or delay <= 0.0 or abs(target - self._steer_angle) <= step:
+            self._steer_angle = target
+            with self._i2c_lock:
+                self.car.set_dir_servo_angle(target)
+            return
+
+        cur = self._steer_angle
+        while abs(target - cur) > step:
+            if cancel_event and cancel_event.is_set():
+                break
+            cur += step if target > cur else -step
+            self._steer_angle = cur
+            with self._i2c_lock:
+                self.car.set_dir_servo_angle(cur)
+            time.sleep(delay)
+        self._steer_angle = target
         with self._i2c_lock:
-            self.car.set_cam_pan_angle(pan)
-            self.car.set_cam_tilt_angle(tilt)
+            self.car.set_dir_servo_angle(target)
+
+    def set_camera_pose(
+        self,
+        pan_deg: float,
+        tilt_deg: float,
+        smooth: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Move pan/tilt servos smoothly toward ``(pan_deg, tilt_deg)``."""
+        target_pan = max(-90.0, min(90.0, float(pan_deg)))
+        target_tilt = max(-35.0, min(65.0, float(tilt_deg)))
+        step = max(0.5, float(self.config.servo_step_deg))
+        delay = self._effective_servo_delay() if smooth else 0.0
+
+        max_delta = max(abs(target_pan - self._pan_angle), abs(target_tilt - self._tilt_angle))
+        if not smooth or delay <= 0.0 or max_delta <= step:
+            self._pan_angle = target_pan
+            self._tilt_angle = target_tilt
+            with self._i2c_lock:
+                self.car.set_cam_pan_angle(target_pan)
+                self.car.set_cam_tilt_angle(target_tilt)
+            return
+
+        steps = max(1, int(round(max_delta / step)))
+        start_pan = self._pan_angle
+        start_tilt = self._tilt_angle
+        for i in range(1, steps + 1):
+            if cancel_event and cancel_event.is_set():
+                return
+            frac = i / float(steps)
+            cur_pan = start_pan + (target_pan - start_pan) * frac
+            cur_tilt = start_tilt + (target_tilt - start_tilt) * frac
+            self._pan_angle = cur_pan
+            self._tilt_angle = cur_tilt
+            with self._i2c_lock:
+                self.car.set_cam_pan_angle(cur_pan)
+                self.car.set_cam_tilt_angle(cur_tilt)
+            time.sleep(delay)
 
     def on_apriltag_observed(self, tag: TagObservation) -> Optional[str]:
         """Snap PiCar-X's pose/room onto Goomba's Dreame map when a known AprilTag is seen."""
@@ -336,8 +403,11 @@ class SafetyNavigator:
         speed: Optional[int] = None,
         steer_angle: float = 0.0,
         cancel_event: Optional[threading.Event] = None,
+        detect_stuck: bool = True,
     ) -> bool:
-        """Drive forward safely; returns False if stopped early by obstacle/cliff/cancel."""
+        """Drive forward safely; returns False if stopped early by obstacle, cliff, stuck, or cancel."""
+        with self._lock:
+            self.safety.stuck_detected = False
         status = self.poll_sensors_once()
         if status.obstacle_blocked or status.cliff_detected:
             logger.info(
@@ -351,23 +421,31 @@ class SafetyNavigator:
 
         spd = speed if speed is not None else self.config.cruise_speed
         logger.info("Driving forward (speed=%d, steer=%.1f, duration=%.2fs, dist=%.1f cm)", spd, steer_angle, duration_s, status.distance_cm)
+        self.set_steer_angle(steer_angle, smooth=True, cancel_event=cancel_event)
         with self._i2c_lock:
-            self.car.set_dir_servo_angle(steer_angle)
             with self._lock:
                 self.safety.moving_forward = True
             self.car.forward(spd)
 
-        deadline = time.time() + max(0.0, duration_s)
+        start_t = time.monotonic()
+        deadline = start_t + max(0.0, duration_s)
         completed = True
+        stuck_window = max(0.3, float(self.config.stuck_check_window_s))
+        stuck_delta = max(0.5, float(self.config.stuck_distance_delta_cm))
+        # Track recent valid in-range ultrasonic pings (timestamp, distance_cm) to spot wheel stalls
+        progress_samples: List[tuple[float, float]] = []
+        if 0 < status.distance_cm < 280.0:
+            progress_samples.append((start_t, status.distance_cm))
+
         try:
             # Brief settle delay so DC motor startup inrush doesn't immediately glitch HC-SR04
-            settle_end = min(deadline, time.time() + 0.08)
-            while time.time() < settle_end:
+            settle_end = min(deadline, start_t + 0.08)
+            while time.monotonic() < settle_end:
                 if cancel_event and cancel_event.is_set():
                     completed = False
                     break
                 time.sleep(0.02)
-            while completed and time.time() < deadline:
+            while completed and time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
                     completed = False
                     break
@@ -375,13 +453,37 @@ class SafetyNavigator:
                 if cur.obstacle_blocked or cur.cliff_detected:
                     completed = False
                     break
+
+                now = time.monotonic()
+                if detect_stuck and 0 < cur.distance_cm < 280.0:
+                    progress_samples.append((now, cur.distance_cm))
+                    cutoff = now - stuck_window
+                    while len(progress_samples) > 2 and progress_samples[0][0] < cutoff:
+                        progress_samples.pop(0)
+                    span = progress_samples[-1][0] - progress_samples[0][0]
+                    if len(progress_samples) >= 4 and span >= stuck_window * 0.85:
+                        dists = [d for _, d in progress_samples]
+                        lo, hi = min(dists), max(dists)
+                        if (hi - lo) < stuck_delta:
+                            logger.warning(
+                                "Stuck detected! Ultrasonic stayed within %.1f cm (%.1f..%.1f cm) over %.1fs while driving -> reversing out",
+                                hi - lo,
+                                lo,
+                                hi,
+                                span,
+                            )
+                            with self._lock:
+                                self.safety.stuck_detected = True
+                            completed = False
+                            break
+
                 time.sleep(0.05)
         finally:
             with self._lock:
                 self.safety.moving_forward = False
             with self._i2c_lock:
                 self.car.stop()
-                self.car.set_dir_servo_angle(0)
+            self.set_steer_angle(0.0, smooth=True)
         return completed
 
     def safe_backward(
@@ -395,38 +497,39 @@ class SafetyNavigator:
         logger.info("Driving backward (speed=%d, steer=%.1f, duration=%.2fs)", spd, steer_angle, duration_s)
         with self._lock:
             self.safety.moving_forward = False
+        self.set_steer_angle(steer_angle, smooth=True, cancel_event=cancel_event)
         with self._i2c_lock:
-            self.car.set_dir_servo_angle(steer_angle)
             self.car.backward(spd)
-        deadline = time.time() + max(0.0, duration_s)
+        deadline = time.monotonic() + max(0.0, duration_s)
         try:
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
                     break
                 time.sleep(0.05)
         finally:
             with self._i2c_lock:
                 self.car.stop()
-                self.car.set_dir_servo_angle(0)
+            self.set_steer_angle(0.0, smooth=True)
 
     def k_turn_escape(
         self,
         direction: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
-        """Ackermann 3-point K-turn to escape corners or obstacles."""
+        """Ackermann 3-point K-turn to reverse free and pivot away from obstacles/snags."""
         turn_dir = direction if direction in (-1, 1) else self._turn_toggle
         self._turn_toggle *= -1
-        # Step 1: Reverse while steering opposite to swing nose around
-        self.safe_backward(duration_s=0.65, steer_angle=-28.0 * turn_dir, cancel_event=cancel_event)
+        # Step 1: Reverse while steering opposite to swing nose clear of snag/obstacle
+        self.safe_backward(duration_s=0.95, steer_angle=-28.0 * turn_dir, cancel_event=cancel_event)
         if cancel_event and cancel_event.is_set():
             return
         # Step 2: Pull forward steering into open space
         self.safe_forward(
-            duration_s=0.65,
+            duration_s=0.85,
             speed=self.config.turn_speed,
             steer_angle=28.0 * turn_dir,
             cancel_event=cancel_event,
+            detect_stuck=False,
         )
 
     def sweep_room(
@@ -437,7 +540,7 @@ class SafetyNavigator:
         on_step: Optional[Callable[[float], bool]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> bool:
-        """Pan camera across the room to let IMX500 + Frigate scan ~180 degrees.
+        """Smoothly pan camera across the room to let IMX500 + Frigate scan ~180 degrees.
 
         If ``on_step(pan_deg)`` returns True, sweep terminates early (e.g. target found).
         """
@@ -449,7 +552,7 @@ class SafetyNavigator:
         for pan in pan_angles:
             if cancel_event and cancel_event.is_set():
                 break
-            self.set_camera_pose(pan, tilt)
+            self.set_camera_pose(pan, tilt, smooth=True, cancel_event=cancel_event)
             # Sleep in small slices so cancellation is responsive
             end_t = time.time() + wait
             while time.time() < end_t:
@@ -460,7 +563,7 @@ class SafetyNavigator:
                 found_early = True
                 break
         if not found_early:
-            self.set_camera_pose(0.0, tilt)
+            self.set_camera_pose(0.0, tilt, smooth=True, cancel_event=cancel_event)
         return found_early
 
     def track_detection_step(
@@ -475,9 +578,9 @@ class SafetyNavigator:
         err_x = (cx - frame_width / 2.0) / max(1.0, frame_width / 2.0)  # [-1, +1]
         err_y = (cy - frame_height / 2.0) / max(1.0, frame_height / 2.0)
 
-        new_pan = self._pan_angle + err_x * 10.0
-        new_tilt = self._tilt_angle - err_y * 8.0
-        self.set_camera_pose(new_pan, new_tilt)
+        new_pan = self._pan_angle + err_x * 6.0
+        new_tilt = self._tilt_angle - err_y * 5.0
+        self.set_camera_pose(new_pan, new_tilt, smooth=True)
 
         if not follow_drive:
             return
@@ -489,8 +592,8 @@ class SafetyNavigator:
             return
 
         steer = max(-28.0, min(28.0, new_pan * 0.6))
+        self.set_steer_angle(steer, smooth=True)
         with self._i2c_lock:
-            self.car.set_dir_servo_angle(steer)
             with self._lock:
                 self.safety.moving_forward = True
             self.car.forward(self.config.turn_speed)

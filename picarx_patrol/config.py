@@ -93,12 +93,16 @@ class PatrolConfig:
     camera_vflip: bool = False
     enable_apriltags: bool = True
 
-    # Safety & mobility tuning (conservative defaults for wood apartment floors)
-    cruise_speed: int = 25
-    turn_speed: int = 22
-    reverse_speed: int = 22
+    # Safety & mobility tuning (gentle speeds for wood apartment floors)
+    cruise_speed: int = 12
+    turn_speed: int = 12
+    reverse_speed: int = 12
+    servo_step_deg: float = 2.0
+    servo_step_delay_s: float = 0.025
     safe_distance_cm: float = 40.0
     stop_distance_cm: float = 24.0
+    stuck_check_window_s: float = 1.4
+    stuck_distance_delta_cm: float = 2.5
     safety_poll_hz: float = 10.0
     enable_cliff_guard: bool = True
     default_head_tilt: int = 12
@@ -153,11 +157,15 @@ class PatrolConfig:
             camera_hflip=_env_bool("CAMERA_HFLIP", rot_180),
             camera_vflip=_env_bool("CAMERA_VFLIP", rot_180),
             enable_apriltags=_env_bool("ENABLE_APRILTAGS", True),
-            cruise_speed=_env_int("CRUISE_SPEED", 25),
-            turn_speed=_env_int("TURN_SPEED", 22),
-            reverse_speed=_env_int("REVERSE_SPEED", 22),
+            cruise_speed=_env_int("CRUISE_SPEED", 12),
+            turn_speed=_env_int("TURN_SPEED", 12),
+            reverse_speed=_env_int("REVERSE_SPEED", 12),
+            servo_step_deg=_env_float("SERVO_STEP_DEG", 2.0),
+            servo_step_delay_s=_env_float("SERVO_STEP_DELAY_S", 0.025),
             safe_distance_cm=_env_float("SAFE_DISTANCE_CM", 40.0),
             stop_distance_cm=_env_float("STOP_DISTANCE_CM", 24.0),
+            stuck_check_window_s=_env_float("STUCK_CHECK_WINDOW_S", 1.4),
+            stuck_distance_delta_cm=_env_float("STUCK_DISTANCE_DELTA_CM", 2.5),
             safety_poll_hz=_env_float("SAFETY_POLL_HZ", 10.0),
             enable_cliff_guard=_env_bool("ENABLE_CLIFF_GUARD", True),
             default_head_tilt=_env_int("DEFAULT_HEAD_TILT", 12),

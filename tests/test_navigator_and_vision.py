@@ -194,6 +194,45 @@ class TestNavigatorAndVision(unittest.TestCase):
         self.assertTrue(st2.obstacle_blocked)
         self.assertAlmostEqual(st2.distance_cm, 14.0, places=1)
 
+    def test_stuck_detection_stops_when_distance_unchanged(self) -> None:
+        cfg = PatrolConfig(
+            simulate=True,
+            stop_distance_cm=24.0,
+            stuck_check_window_s=0.35,
+            stuck_distance_delta_cm=2.5,
+        )
+        # Constant distance (~80 cm) -> should detect stuck and abort safe_forward early
+        stuck_car = SimulatedCar(distance_cm=80.0)
+        nav = SafetyNavigator(car=stuck_car, config=cfg, apartment_map=self.apt)
+        ok = nav.safe_forward(duration_s=1.5)
+        self.assertFalse(ok)
+        self.assertTrue(nav.get_safety_status().stuck_detected)
+
+        # Decreasing distance (moving toward wall) -> should complete without triggering stuck
+        class MovingCar(SimulatedCar):
+            def __init__(self) -> None:
+                super().__init__(distance_cm=140.0)
+                self._d = 140.0
+
+            def get_distance(self) -> float:
+                self._d = max(50.0, self._d - 3.0)
+                return self._d
+
+        moving_car = MovingCar()
+        nav2 = SafetyNavigator(car=moving_car, config=cfg, apartment_map=self.apt)
+        ok2 = nav2.safe_forward(duration_s=0.6)
+        self.assertTrue(ok2)
+        self.assertFalse(nav2.get_safety_status().stuck_detected)
+
+    def test_smooth_servo_ramping(self) -> None:
+        cfg = PatrolConfig(simulate=False, servo_step_deg=10.0, servo_step_delay_s=0.001)
+        car = SimulatedCar(distance_cm=120.0)
+        nav = SafetyNavigator(car=car, config=cfg, apartment_map=self.apt)
+        nav.set_camera_pose(40.0, 12.0, smooth=True)
+        pan_cmds = [h for h in car.history if h.startswith("pan:")]
+        self.assertGreaterEqual(len(pan_cmds), 4)
+        self.assertEqual(pan_cmds[-1], "pan:40.0")
+
 
 if __name__ == "__main__":
     unittest.main()
