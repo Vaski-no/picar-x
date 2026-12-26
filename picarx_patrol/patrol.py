@@ -371,6 +371,8 @@ class PatrolEngine:
                 "distance_cm": round(safety.distance_cm, 1),
                 "obstacle_blocked": safety.obstacle_blocked,
                 "cliff_detected": safety.cliff_detected,
+                "battery_voltage": safety.battery_voltage,
+                "battery_percent": safety.battery_percent,
                 "vision_backend": self.vision.backend_mode,
                 "pose": self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
             }

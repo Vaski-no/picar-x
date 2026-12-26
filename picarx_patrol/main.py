@@ -148,8 +148,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             engine.set_mode(args.mode, target_room=args.room, search_target=args.target)
 
         logger.info("PiCar-X Patrol running (mode=%s, stream=http://<pi-ip>:%d/mjpg)", engine.mode, config.stream_port)
+        last_telemetry_push = time.monotonic()
         while not stop_requested:
             time.sleep(0.25)
+            if bridge and (time.monotonic() - last_telemetry_push) >= 15.0:
+                last_telemetry_push = time.monotonic()
+                bridge.publish_status(engine.get_status())
     finally:
         logger.info("Shutting down PiCar-X Patrol...")
         engine.stop_active_task()

@@ -2,17 +2,45 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import logging
+from statistics import median
 import threading
 import time
-from typing import Any, Callable, List, Optional, Protocol, Sequence
+from typing import Any, Callable, Deque, List, Optional, Protocol, Sequence
 
 from .config import PatrolConfig
 from .dreame_map import ApartmentMap, WorldPose
 from .vision_imx500 import Detection, TagObservation
 
 logger = logging.getLogger(__name__)
+
+# Piecewise-linear 2S 18650 Li-ion discharge curve under Pi 4B + AI Camera load
+# (SunFounder Robot HAT battery LEDs: >7.6 V = 2 LEDs, >7.15 V = 1 LED, <=7.15 V = 0 LEDs)
+_BATTERY_2S_CURVE = (
+    (6.40, 0),
+    (6.80, 5),
+    (7.15, 20),
+    (7.40, 40),
+    (7.70, 65),
+    (8.00, 85),
+    (8.30, 100),
+)
+
+
+def battery_voltage_to_percent(voltage_v: float) -> int:
+    """Convert a 2S 18650 pack voltage (V) to an estimated charge percentage (0..100)."""
+    v = float(voltage_v)
+    if v <= _BATTERY_2S_CURVE[0][0]:
+        return 0
+    if v >= _BATTERY_2S_CURVE[-1][0]:
+        return 100
+    for (v0, p0), (v1, p1) in zip(_BATTERY_2S_CURVE, _BATTERY_2S_CURVE[1:]):
+        if v <= v1:
+            frac = (v - v0) / (v1 - v0)
+            return int(round(p0 + frac * (p1 - p0)))
+    return 100
 
 
 class CarHardware(Protocol):
@@ -31,9 +59,15 @@ class CarHardware(Protocol):
 class SimulatedCar:
     """In-memory mock of ``picarx.Picarx`` for dry runs and unit tests."""
 
-    def __init__(self, distance_cm: float = 120.0, cliff: bool = False):
+    def __init__(
+        self,
+        distance_cm: float = 120.0,
+        cliff: bool = False,
+        battery_voltage: float = 7.95,
+    ):
         self.distance_cm = distance_cm
         self.cliff = cliff
+        self.battery_voltage = battery_voltage
         self.speed = 0
         self.direction = 0  # +1 forward, -1 backward, 0 stop
         self.dir_angle = 0.0
@@ -77,6 +111,9 @@ class SimulatedCar:
     def get_cliff_status(self, gm_val_list: List[float]) -> bool:
         return self.cliff or any(v <= 300.0 for v in gm_val_list)
 
+    def get_battery_voltage(self) -> float:
+        return float(self.battery_voltage)
+
     def reset(self) -> None:
         self.stop()
         self.set_dir_servo_angle(0)
@@ -101,6 +138,8 @@ class SafetyStatus:
     moving_forward: bool = False
     adc_poisoned: bool = False
     stuck_detected: bool = False
+    battery_voltage: Optional[float] = None
+    battery_percent: Optional[int] = None
 
 
 class SafetyNavigator:
@@ -123,6 +162,13 @@ class SafetyNavigator:
         self._running = False
         self._safety_thread: Optional[threading.Thread] = None
         self._adc_poison_warned = False
+
+        # Robot HAT battery ADC ("A4" with 3x divider), lazily initialized after Picarx() reset_mcu()
+        self._battery_adc: Any = None
+        self._battery_adc_unavailable = False
+        self._battery_samples: Deque[float] = deque(maxlen=3)
+        self._last_battery_poll: float = 0.0
+        self._battery_poll_interval_s: float = 15.0
 
         self.safety = SafetyStatus()
         self._last_grayscale: List[float] = []
@@ -158,12 +204,46 @@ class SafetyNavigator:
                 self.current_pose = apartment_map.charger_position
                 self.current_room = self._infer_initial_room()
 
+    def read_battery_voltage(self) -> Optional[float]:
+        """Read Robot HAT battery pack voltage (A4 * 3) with median smoothing and I2C locking."""
+        raw_v: Optional[float] = None
+        with self._i2c_lock:
+            try:
+                if hasattr(self.car, "get_battery_voltage"):
+                    raw_v = float(self.car.get_battery_voltage())
+                elif not self._battery_adc_unavailable:
+                    if self._battery_adc is None:
+                        from robot_hat import ADC  # type: ignore
+
+                        self._battery_adc = ADC("A4")
+                    raw_v = float(self._battery_adc.read_voltage()) * 3.0
+            except ImportError as exc:
+                self._battery_adc_unavailable = True
+                logger.debug("robot_hat ADC unavailable: %s", exc)
+                return self.get_safety_status().battery_voltage
+            except Exception as exc:
+                logger.debug("Battery ADC read error: %s", exc)
+                return self.get_safety_status().battery_voltage
+
+        self._last_battery_poll = time.monotonic()
+        if raw_v is None or raw_v < 0.5 or raw_v > 10.5:
+            return self.get_safety_status().battery_voltage
+
+        self._battery_samples.append(raw_v)
+        smoothed = round(float(median(self._battery_samples)), 2)
+        pct = battery_voltage_to_percent(smoothed)
+        with self._lock:
+            self.safety.battery_voltage = smoothed
+            self.safety.battery_percent = pct
+        return smoothed
+
     def start(self) -> None:
         if self._running:
             return
         self._running = True
         with self._i2c_lock:
             self.car.reset()
+        self.read_battery_voltage()
         self.set_camera_pose(0.0, self.config.default_head_tilt)
         self._safety_thread = threading.Thread(
             target=self._safety_loop, name="picarx-safety", daemon=True
@@ -287,6 +367,11 @@ class SafetyNavigator:
             self.poll_sensors_once()
             with self._lock:
                 moving = self.safety.moving_forward
+            now = time.monotonic()
+            elapsed = now - self._last_battery_poll
+            # Read battery voltage while stationary (avoids motor-inrush sag) or every 30s if continuously moving
+            if (not moving and elapsed >= self._battery_poll_interval_s) or elapsed >= 30.0:
+                self.read_battery_voltage()
             # Poll fast only while moving; keep idle I2C traffic gentle for Robot HAT STM32 stability
             sleep_for = active_period if moving else idle_period
             end_t = time.monotonic() + sleep_for
@@ -305,6 +390,8 @@ class SafetyNavigator:
                 moving_forward=self.safety.moving_forward,
                 adc_poisoned=self.safety.adc_poisoned,
                 stuck_detected=self.safety.stuck_detected,
+                battery_voltage=self.safety.battery_voltage,
+                battery_percent=self.safety.battery_percent,
             )
 
     def emergency_stop(self) -> None:

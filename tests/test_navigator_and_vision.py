@@ -281,6 +281,34 @@ class TestNavigatorAndVision(unittest.TestCase):
         self.assertEqual(nav._pan_angle, prev_pan)
         self.assertEqual(nav._tilt_angle, prev_tilt)
 
+    def test_battery_curve_and_median_smoothing(self) -> None:
+        from picarx_patrol.navigator import battery_voltage_to_percent
+
+        self.assertEqual(battery_voltage_to_percent(8.40), 100)
+        self.assertEqual(battery_voltage_to_percent(8.30), 100)
+        self.assertEqual(battery_voltage_to_percent(7.70), 65)
+        self.assertEqual(battery_voltage_to_percent(7.15), 20)
+        self.assertEqual(battery_voltage_to_percent(6.40), 0)
+        self.assertEqual(battery_voltage_to_percent(5.90), 0)
+
+        car = SimulatedCar(distance_cm=120.0, battery_voltage=7.70)
+        nav = SafetyNavigator(car=car, config=self.cfg, apartment_map=self.apt)
+        v1 = nav.read_battery_voltage()
+        self.assertAlmostEqual(v1 or 0.0, 7.70, places=2)
+        self.assertEqual(nav.get_safety_status().battery_percent, 65)
+
+        # Single momentary motor-sag dip (7.00 V) followed by normal 7.68 V -> median stays ~7.68 V
+        car.battery_voltage = 7.00
+        nav.read_battery_voltage()
+        car.battery_voltage = 7.68
+        v3 = nav.read_battery_voltage()
+        self.assertAlmostEqual(v3 or 0.0, 7.68, places=2)
+
+        # Out-of-range glitch (0.0 V when HAT off / I2C glitch) is ignored
+        car.battery_voltage = 0.0
+        v4 = nav.read_battery_voltage()
+        self.assertAlmostEqual(v4 or 0.0, 7.68, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

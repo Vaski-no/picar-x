@@ -272,6 +272,34 @@ class HomeAssistantMqttBridge:
                 },
             ),
             (
+                f"{ha}/sensor/{pfx}_battery/config",
+                {
+                    "name": "Battery",
+                    "unique_id": f"{pfx}_battery",
+                    "state_topic": f"{pfx}/state/battery_pct",
+                    "unit_of_measurement": "%",
+                    "device_class": "battery",
+                    "state_class": "measurement",
+                    "availability_topic": avail,
+                    "device": dev,
+                },
+            ),
+            (
+                f"{ha}/sensor/{pfx}_battery_voltage/config",
+                {
+                    "name": "Battery Voltage",
+                    "unique_id": f"{pfx}_battery_voltage",
+                    "state_topic": f"{pfx}/state/battery_v",
+                    "unit_of_measurement": "V",
+                    "device_class": "voltage",
+                    "state_class": "measurement",
+                    "entity_category": "diagnostic",
+                    "suggested_display_precision": 2,
+                    "availability_topic": avail,
+                    "device": dev,
+                },
+            ),
+            (
                 f"{ha}/sensor/{pfx}_last_sighting/config",
                 {
                     "name": "Last Sighting",
@@ -395,6 +423,10 @@ class HomeAssistantMqttBridge:
         self._publish(f"{pfx}/state/search_target", status["search_target"], retain=True)
         self._publish(f"{pfx}/state/distance_cm", str(status["distance_cm"]))
         self._publish(f"{pfx}/state/obstacle", "ON" if status["obstacle_blocked"] else "OFF")
+        if status.get("battery_percent") is not None:
+            self._publish(f"{pfx}/state/battery_pct", str(status["battery_percent"]), retain=True)
+        if status.get("battery_voltage") is not None:
+            self._publish(f"{pfx}/state/battery_v", f"{float(status['battery_voltage']):.2f}", retain=True)
         self._publish(f"{pfx}/state/json", status)
 
     def publish_patrol_map(self) -> None:

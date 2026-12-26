@@ -190,6 +190,36 @@ class TestPatrolAndMqtt(unittest.TestCase):
         self.assertEqual(found_events[0]["identity"], "sao")
         self.assertEqual(found_events[0]["source"], "frigate")
 
+    def test_battery_ha_mqtt_discovery_and_state(self) -> None:
+        self.car.battery_voltage = 7.70
+        self.nav.read_battery_voltage()
+
+        mock_mqtt = MockMqttClient()
+        bridge = HomeAssistantMqttBridge(self.cfg, self.engine, mqtt_client=mock_mqtt)
+        bridge.start()
+
+        bat_cfg = [
+            json.loads(p)
+            for t, p, _ in mock_mqtt.published
+            if t == "homeassistant/sensor/picarx_battery/config"
+        ]
+        volt_cfg = [
+            json.loads(p)
+            for t, p, _ in mock_mqtt.published
+            if t == "homeassistant/sensor/picarx_battery_voltage/config"
+        ]
+        self.assertEqual(len(bat_cfg), 1)
+        self.assertEqual(bat_cfg[0]["device_class"], "battery")
+        self.assertEqual(bat_cfg[0]["unit_of_measurement"], "%")
+        self.assertEqual(len(volt_cfg), 1)
+        self.assertEqual(volt_cfg[0]["device_class"], "voltage")
+        self.assertEqual(volt_cfg[0]["unit_of_measurement"], "V")
+
+        pct_msgs = [p for t, p, r in mock_mqtt.published if t == "picarx/state/battery_pct" and r]
+        v_msgs = [p for t, p, r in mock_mqtt.published if t == "picarx/state/battery_v" and r]
+        self.assertEqual(pct_msgs[-1], "65")
+        self.assertEqual(v_msgs[-1], "7.70")
+
 
 if __name__ == "__main__":
     unittest.main()
