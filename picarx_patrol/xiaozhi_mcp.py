@@ -8,18 +8,17 @@ camera inspection, status/battery, and safe manual driving as standard MCP JSON-
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 import urllib.parse
-import urllib.request
 
 from .config import PatrolConfig
 from .ha_mqtt import NORWEGIAN_ROOM_ALIASES
 from .patrol import PatrolEngine
+from .vlm_vision import describe_frame_with_vlm, has_vlm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -43,60 +42,6 @@ def redact_mcp_url(url: str) -> str:
         )
     except Exception:
         return "<redacted-mcp-url>"
-
-
-def describe_frame_with_openai_vision(
-    jpeg_bytes: bytes,
-    question: str,
-    api_key: str,
-    model: str = "gpt-4o-mini",
-    timeout_s: float = 15.0,
-) -> Optional[str]:
-    """Answer a free-form visual question about a PiCar-X camera snapshot via OpenAI Vision."""
-    if not api_key or not jpeg_bytes:
-        return None
-
-    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    body = {
-        "model": model,
-        "max_tokens": 180,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are the eyes of a small indoor robot car (PiCar-X). "
-                    "Answer the user's question concisely in 1-2 sentences based on the camera image."
-                ),
-            },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": question},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
-                    },
-                ],
-            },
-        ],
-    }
-    req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        content = data["choices"][0]["message"]["content"]
-        return str(content).strip() if content else None
-    except Exception as exc:
-        logger.warning("OpenAI Vision describe call failed: %s", exc)
-        return None
 
 
 class XiaozhiMcpBridge:
@@ -351,18 +296,13 @@ class XiaozhiMcpBridge:
                     answer: Optional[str] = None
                     if self._vision_describer is not None:
                         answer = self._vision_describer(jpeg, question)
-                    elif self.config.openai_api_key:
-                        answer = describe_frame_with_openai_vision(
-                            jpeg,
-                            question,
-                            api_key=self.config.openai_api_key,
-                            model=self.config.openai_vision_model,
-                        )
+                    elif has_vlm_configured(self.config):
+                        answer = describe_frame_with_vlm(jpeg, question, self.config)
                     if answer:
                         result["vision_answer"] = answer
                     else:
                         result["vision_note"] = (
-                            "Detailed VLM description unavailable (OPENAI_API_KEY not configured); "
+                            "Detailed VLM description unavailable (set GEMINI_API_KEY in .env); "
                             "returning live IMX500 object detections instead."
                         )
                 return self._ok(result)

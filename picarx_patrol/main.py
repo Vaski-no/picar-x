@@ -155,6 +155,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.mode != "idle":
             engine.set_mode(args.mode, target_room=args.room, search_target=args.target)
 
+        if config.gemini_api_key:
+            logger.info("Custom object VLM enabled: Google Gemini (%s)", config.gemini_vision_model)
+        elif config.openai_api_key:
+            logger.info("Custom object VLM enabled: OpenAI (%s)", config.openai_vision_model)
+
         logger.info("PiCar-X Patrol running (mode=%s, stream=http://<pi-ip>:%d/mjpg)", engine.mode, config.stream_port)
         last_telemetry_push = time.monotonic()
         while not stop_requested:

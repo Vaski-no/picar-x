@@ -23,6 +23,7 @@ from .config import PatrolConfig
 from .dreame_map import ApartmentMap
 from .navigator import SafetyNavigator
 from .vision_imx500 import COCO_LABELS, Detection, VisionService
+from .vlm_vision import has_vlm_configured, verify_target_with_openai, verify_target_with_vlm
 
 logger = logging.getLogger(__name__)
 
@@ -218,57 +219,15 @@ def verify_target_with_openai_vision(
     model: str = "gpt-4o-mini",
     timeout_s: float = 15.0,
 ) -> Tuple[bool, str]:
-    """Ask OpenAI Vision (strict JSON, no eval) whether ``target_description`` is visible."""
-    if not api_key or not jpeg_bytes:
-        return (False, "")
-
-    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    body = {
-        "model": model,
-        "response_format": {"type": "json_object"},
-        "max_tokens": 120,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You inspect a robot car camera frame. Reply ONLY with JSON: "
-                    '{"found": true/false, "confidence": 0.0-1.0, "summary": "short description"}'
-                ),
-            },
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": f"Is '{target_description}' clearly visible in this frame?",
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
-                    },
-                ],
-            },
-        ],
-    }
-    req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
+    """Backwards-compatible wrapper around ``vlm_vision.verify_target_with_openai``."""
+    found, _conf, summary = verify_target_with_openai(
+        jpeg_bytes,
+        target_description,
+        api_key=api_key,
+        model=model,
+        timeout_s=timeout_s,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            parsed = json.loads(resp.read().decode("utf-8"))
-        content = parsed["choices"][0]["message"]["content"]
-        result = json.loads(content)
-        found = bool(result.get("found")) and float(result.get("confidence", 0.0)) >= 0.55
-        return (found, str(result.get("summary", "")))
-    except Exception as exc:
-        logger.warning("OpenAI Vision check failed: %s", exc)
-        return (False, "")
+    return (found, summary)
 
 
 class PatrolEngine:
@@ -302,6 +261,7 @@ class PatrolEngine:
 
         # Recent Frigate face/object detections injected via MQTT
         self._frigate_recent: List[Sighting] = []
+        self._last_vlm_call_t: float = 0.0
 
         # Callbacks for HA MQTT bridge
         self.on_status_change: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -572,8 +532,8 @@ class PatrolEngine:
         path.write_bytes(jpeg)
         return (str(path), jpeg)
 
-    def _matches_query(self, query: SearchQuery) -> Optional[Sighting]:
-        """Check IMX500 detections, recent Frigate face/object events, and optional VLM."""
+    def _matches_query(self, query: SearchQuery, allow_vlm: bool = True) -> Optional[Sighting]:
+        """Check IMX500 detections, recent Frigate face/object events, and optional Gemini/OpenAI VLM."""
         # 1. Check recent Frigate face recognition / Coral detections first (for person names!)
         now = time.time()
         with self._lock:
@@ -611,28 +571,43 @@ class PatrolEngine:
                 if fs.label.lower() == query.coco_label.lower():
                     return fs
 
-        # 4. Optional OpenAI Vision fallback for non-COCO items (keys, glasses, etc.)
-        if query.use_vlm_fallback and self.config.openai_api_key and query.raw_text:
-            clean_jpeg = self.vision.get_snapshot_jpeg(annotated=False)
-            found, summary = verify_target_with_openai_vision(
-                clean_jpeg,
-                query.raw_text,
-                api_key=self.config.openai_api_key,
-                model=self.config.openai_vision_model,
-            )
-            if found:
-                snap_path, _ = self._save_snapshot(query.raw_text, annotated=False)
-                sighting = Sighting(
-                    label=query.raw_text,
-                    identity=summary or None,
-                    room=self.navigator.current_room,
-                    confidence=0.85,
-                    source="vlm",
-                    pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
-                    snapshot_path=snap_path,
+        # 4. Optional Google Gemini (preferred) or OpenAI Vision fallback for custom items (e.g. Pikachu plushie, keys)
+        if (
+            allow_vlm
+            and query.use_vlm_fallback
+            and has_vlm_configured(self.config)
+            and query.raw_text
+        ):
+            now_mono = time.monotonic()
+            min_gap = max(0.0, float(self.config.vlm_min_interval_s))
+            if (now_mono - self._last_vlm_call_t) >= min_gap:
+                self._last_vlm_call_t = now_mono
+                clean_jpeg = self.vision.get_snapshot_jpeg(annotated=False)
+                found, conf, summary, provider = verify_target_with_vlm(
+                    clean_jpeg,
+                    query.raw_text,
+                    self.config,
                 )
-                self.sightings.record(sighting)
-                return sighting
+                if found:
+                    logger.info(
+                        "VLM (%s) matched '%s' (conf=%.2f): %s",
+                        provider,
+                        query.raw_text,
+                        conf,
+                        summary or "visible",
+                    )
+                    snap_path, _ = self._save_snapshot(query.raw_text, annotated=False)
+                    sighting = Sighting(
+                        label=query.raw_text,
+                        identity=summary or None,
+                        room=self.navigator.current_room,
+                        confidence=conf or 0.85,
+                        source=provider or "vlm",
+                        pose=self.navigator.current_pose.to_dict() if self.navigator.current_pose else None,
+                        snapshot_path=snap_path,
+                    )
+                    self.sightings.record(sighting)
+                    return sighting
 
         return None
 
@@ -711,7 +686,7 @@ class PatrolEngine:
         logged_lock = False
         while time.time() < deadline and not self._cancel_event.is_set():
             if query is not None:
-                hit = self._matches_query(query)
+                hit = self._matches_query(query, allow_vlm=False)
                 if hit:
                     return hit
             person, face = self._pick_person_and_face()
@@ -730,7 +705,7 @@ class PatrolEngine:
                 if stop_once_locked and locked:
                     break
             time.sleep(0.15)
-        return self._matches_query(query) if query is not None else None
+        return self._matches_query(query, allow_vlm=False) if query is not None else None
 
     def _run_patrol_rooms(self, rooms: List[Any]) -> None:
         max_legs = max(1, self.config.patrol_max_legs if len(rooms) > 1 else min(3, self.config.patrol_max_legs))

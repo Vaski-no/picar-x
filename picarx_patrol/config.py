@@ -124,7 +124,10 @@ class PatrolConfig:
     tts_engine: str = "piper"
     tts_model: str = "en_US-ryan-low"
 
-    # Optional OpenAI Vision fallback for non-COCO queries
+    # Optional Google Gemini Vision (preferred) or OpenAI Vision fallback for custom objects (e.g. Pikachu plushie)
+    gemini_api_key: str = ""
+    gemini_vision_model: str = "gemini-3.5-flash-lite"
+    vlm_min_interval_s: float = 1.5
     openai_api_key: str = ""
     openai_vision_model: str = "gpt-4o-mini"
 
@@ -190,8 +193,13 @@ class PatrolConfig:
             enable_tts=_env_bool("ENABLE_TTS", False),
             tts_engine=os.getenv("TTS_ENGINE", "piper"),
             tts_model=os.getenv("TTS_MODEL", "en_US-ryan-low"),
-            openai_api_key=os.getenv("OPENAI_API_KEY", ""),
-            openai_vision_model=os.getenv("OPENAI_VISION_MODEL", "gpt-4o-mini"),
+            gemini_api_key=(
+                os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+            ).strip(),
+            gemini_vision_model=os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip(),
+            vlm_min_interval_s=_env_float("VLM_MIN_INTERVAL_S", 1.5),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_vision_model=os.getenv("OPENAI_VISION_MODEL", "gpt-4o-mini").strip(),
             data_dir=Path(os.getenv("PICARX_DATA_DIR", str(default_data_dir))),
             simulate=simulate or _env_bool("PICARX_SIMULATE", False),
         )
