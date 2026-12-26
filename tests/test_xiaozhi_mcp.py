@@ -150,6 +150,46 @@ class TestXiaozhiMcpBridge(unittest.TestCase):
         bad_room = self.bridge.call_tool("picar_patrol", {"room": "Balcony"})
         self.assertTrue(bad_room["isError"])
 
+    def test_picar_find_and_status_report_found_result_and_newest_sightings(self) -> None:
+        from unittest.mock import patch
+        from picarx_patrol.patrol import Sighting
+
+        # Seed 6 older sightings so newest-first sorting is tested against the [:5] slice
+        for idx in range(6):
+            self.store.record(
+                Sighting(
+                    label=f"old_item_{idx}",
+                    room="Hallway",
+                    confidence=0.8,
+                    source="imx500",
+                    timestamp=1000.0 + idx,
+                )
+            )
+
+        self.cfg.gemini_api_key = "fake-key"
+        self.cfg.vlm_min_interval_s = 0.0
+        self.vision.start(start_http=False)
+        try:
+            with patch(
+                "picarx_patrol.patrol.verify_target_with_vlm",
+                return_value=(True, 1.0, "A Pikachu plush toy is clearly visible.", "gemini"),
+            ):
+                find_res = self.bridge.call_tool("picar_find", {"target": "Pikachu", "wait_s": 2.0})
+                self.assertFalse(find_res["isError"])
+                find_payload = json.loads(find_res["content"][0]["text"])
+                self.assertEqual(find_payload["status"], "found")
+                self.assertEqual(find_payload["result"]["target"], "Pikachu")
+                self.assertIn("Pikachu plush toy", find_payload["result"]["summary"])
+
+                # Subsequent picar_status must also show last_search_result and Pikachu at index 0 of recent_sightings
+                st_res = self.bridge.call_tool("picar_status", {})
+                st_payload = json.loads(st_res["content"][0]["text"])
+                self.assertTrue(st_payload["last_search_result"]["found"])
+                self.assertEqual(st_payload["last_search_result"]["target"], "Pikachu")
+                self.assertEqual(st_payload["recent_sightings"][0]["label"], "Pikachu")
+        finally:
+            self.vision.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

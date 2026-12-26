@@ -209,7 +209,13 @@ class SightingsStore:
 
     def latest_all(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [s.to_dict() for s in self._latest_by_key.values()]
+            seen_ids = set()
+            unique: List[Sighting] = []
+            for s in sorted(self._latest_by_key.values(), key=lambda x: x.timestamp, reverse=True):
+                if id(s) not in seen_ids:
+                    seen_ids.add(id(s))
+                    unique.append(s)
+            return [s.to_dict() for s in unique]
 
 
 def verify_target_with_openai_vision(
@@ -262,6 +268,7 @@ class PatrolEngine:
         # Recent Frigate face/object detections injected via MQTT
         self._frigate_recent: List[Sighting] = []
         self._last_vlm_call_t: float = 0.0
+        self._last_search_result: Optional[Dict[str, Any]] = None
 
         # Callbacks for HA MQTT bridge
         self.on_status_change: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -333,6 +340,7 @@ class PatrolEngine:
                 "current_room": self.navigator.current_room,
                 "target_room": self._target_room,
                 "search_target": self._search_target,
+                "last_search_result": dict(self._last_search_result) if self._last_search_result else None,
                 "distance_cm": round(safety.distance_cm, 1),
                 "obstacle_blocked": safety.obstacle_blocked,
                 "cliff_detected": safety.cliff_detected,
@@ -477,6 +485,16 @@ class PatrolEngine:
 
         with self._lock:
             self._mode = mode
+            if mode == "search_and_find":
+                self._last_search_result = {
+                    "target": self._search_target or "person",
+                    "status": "searching",
+                    "found": False,
+                    "room": self.navigator.current_room,
+                    "summary": "",
+                    "source": None,
+                    "timestamp": round(time.time(), 1),
+                }
         self._emit_status()
 
         if mode in ("patrol_all", "patrol_room", "search_and_find", "follow_person"):
@@ -776,6 +794,17 @@ class PatrolEngine:
                 prior.source,
             )
 
+        with self._lock:
+            self._last_search_result = {
+                "target": query.raw_text,
+                "status": "searching",
+                "found": False,
+                "room": self.navigator.current_room,
+                "summary": "",
+                "source": None,
+                "timestamp": round(time.time(), 1),
+            }
+
         max_legs = max(1, self.config.patrol_max_legs)
         leg_s = max(0.5, self.config.patrol_leg_duration_s)
         found_sighting: List[Sighting] = []
@@ -826,14 +855,39 @@ class PatrolEngine:
 
         if found_sighting:
             hit = found_sighting[0]
-            _, jpeg = self._save_snapshot(hit.identity or hit.label, annotated=True)
-            who = hit.identity or hit.label
-            logger.info("FOUND '%s' in %s (source=%s)!", who, hit.room, hit.source)
+            _, jpeg = self._save_snapshot(query.raw_text or hit.label, annotated=True)
+            who = query.raw_text if hit.source in ("gemini", "openai", "vlm") else (hit.identity or hit.label)
+            summary = hit.identity if hit.source in ("gemini", "openai", "vlm") and hit.identity else f"Found {who} in {hit.room}."
+            with self._lock:
+                self._last_search_result = {
+                    "target": query.raw_text,
+                    "status": "found",
+                    "found": True,
+                    "room": hit.room,
+                    "summary": summary,
+                    "confidence": round(hit.confidence, 2),
+                    "source": hit.source,
+                    "timestamp": round(hit.timestamp, 1),
+                }
+            logger.info("FOUND '%s' in %s (source=%s): %s", who, hit.room, hit.source, summary)
             self._speak_async(f"Found {who} in {hit.room}")
+            self._emit_status()
             if self.on_search_found:
                 self.on_search_found(hit, jpeg)
             return hit
+
+        with self._lock:
+            self._last_search_result = {
+                "target": query.raw_text,
+                "status": "not_found",
+                "found": False,
+                "room": self.navigator.current_room,
+                "summary": f"Searched {max_legs} patrol legs and did not spot '{query.raw_text}'.",
+                "source": None,
+                "timestamp": round(time.time(), 1),
+            }
         logger.info("Search finished after %d legs: '%s' not found.", max_legs, query.raw_text)
+        self._emit_status()
         return None
 
     def _run_follow_person(self) -> None:

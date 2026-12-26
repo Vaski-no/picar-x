@@ -210,6 +210,7 @@ class XiaozhiMcpBridge:
                     "current_room": status["current_room"],
                     "target_room": status["target_room"],
                     "search_target": status["search_target"],
+                    "last_search_result": status.get("last_search_result"),
                     "battery_percent": status.get("battery_percent"),
                     "battery_voltage": status.get("battery_voltage"),
                     "low_battery": status.get("low_battery", False),
@@ -246,10 +247,41 @@ class XiaozhiMcpBridge:
                     return self._err("Missing required 'target' parameter.")
                 last_seen = self.engine.sightings.lookup(target)
                 self.engine.set_mode("search_and_find", search_target=target)
+
+                # Wait briefly so if the target is spotted on the first sweep, XiaoZhi announces it immediately
+                default_wait = 0.0 if self.config.simulate else 6.0
+                wait_s = max(0.0, min(10.0, float(args.get("wait_s", default_wait))))
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline:
+                    cur = self.engine.get_status()
+                    res = cur.get("last_search_result") or {}
+                    if res.get("status") in ("found", "not_found") and cur.get("mode") == "idle":
+                        return self._ok(
+                            {
+                                "status": res["status"],
+                                "mode": cur["mode"],
+                                "target": target,
+                                "result": res,
+                            }
+                        )
+                    time.sleep(0.2)
+
+                cur = self.engine.get_status()
+                res = cur.get("last_search_result") or {}
+                if res.get("status") in ("found", "not_found"):
+                    return self._ok(
+                        {
+                            "status": res["status"],
+                            "mode": cur["mode"],
+                            "target": target,
+                            "result": res,
+                        }
+                    )
                 resp: Dict[str, Any] = {
                     "status": "searching",
                     "mode": "search_and_find",
                     "target": target,
+                    "note": "Still searching the apartment in the background; ask me for status in a few seconds for the result.",
                 }
                 if last_seen:
                     resp["last_known_sighting"] = last_seen.to_dict()
