@@ -116,6 +116,9 @@ class PatrolConfig:
     battery_critical_percent: int = 10
     ha_notify_service: str = "persistent_notification/create"
 
+    # Optional XiaoZhi ESP32-S3 MCP WebSocket endpoint (e.g. wss://api.xiaozhi.me/mcp/?token=...)
+    xiaozhi_mcp_endpoint: str = ""
+
     # Optional SunFounder 2.1.x local offline TTS (Piper / Espeak via picarx.tts)
     enable_tts: bool = False
     tts_engine: str = "piper"
@@ -181,6 +184,9 @@ class PatrolConfig:
             battery_low_percent=_env_int("BATTERY_LOW_PERCENT", 20),
             battery_critical_percent=_env_int("BATTERY_CRITICAL_PERCENT", 10),
             ha_notify_service=os.getenv("HA_NOTIFY_SERVICE", "persistent_notification/create").strip(),
+            xiaozhi_mcp_endpoint=(
+                os.getenv("XIAOZHI_MCP_ENDPOINT") or os.getenv("MCP_ENDPOINT") or ""
+            ).strip(),
             enable_tts=_env_bool("ENABLE_TTS", False),
             tts_engine=os.getenv("TTS_ENGINE", "piper"),
             tts_model=os.getenv("TTS_MODEL", "en_US-ryan-low"),

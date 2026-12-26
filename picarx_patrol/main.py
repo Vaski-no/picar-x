@@ -17,6 +17,7 @@ from .ha_mqtt import HomeAssistantMqttBridge
 from .navigator import CarHardware, SafetyNavigator, SimulatedCar
 from .patrol import PatrolEngine
 from .vision_imx500 import VisionService
+from .xiaozhi_mcp import XiaozhiMcpBridge
 
 logger = logging.getLogger("picarx_patrol")
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +121,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.no_mqtt:
         bridge = HomeAssistantMqttBridge(config=config, engine=engine, on_sync_map=_resync_map)
 
+    xiaozhi_mcp: Optional[XiaozhiMcpBridge] = None
+    if config.xiaozhi_mcp_endpoint:
+        xiaozhi_mcp = XiaozhiMcpBridge(config=config, engine=engine)
+
     stop_requested = False
 
     def _handle_sig(_signum: int, _frame: object) -> None:
@@ -144,6 +149,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         vision.start(start_http=True)
         if bridge:
             bridge.start()
+        if xiaozhi_mcp:
+            xiaozhi_mcp.start()
         engine.check_battery_alerts()
         if args.mode != "idle":
             engine.set_mode(args.mode, target_room=args.room, search_target=args.target)
@@ -160,6 +167,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         logger.info("Shutting down PiCar-X Patrol...")
         engine.stop_active_task()
+        if xiaozhi_mcp:
+            xiaozhi_mcp.stop()
         navigator.stop()
         if bridge:
             bridge.stop()
