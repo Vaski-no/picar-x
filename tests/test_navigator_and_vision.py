@@ -233,6 +233,27 @@ class TestNavigatorAndVision(unittest.TestCase):
         self.assertGreaterEqual(len(pan_cmds), 4)
         self.assertEqual(pan_cmds[-1], "pan:40.0")
 
+    def test_low_pwm_motor_scaling(self) -> None:
+        class FakePwmPin:
+            def __init__(self) -> None:
+                self.values = []
+
+            def pulse_width_percent(self, val: int) -> None:
+                self.values.append(val)
+
+        class PwmCar(SimulatedCar):
+            def __init__(self) -> None:
+                super().__init__(distance_cm=150.0)
+                self.motor_speed_pins = [FakePwmPin(), FakePwmPin()]
+
+        car = PwmCar()
+        nav = SafetyNavigator(car=car, config=self.cfg, apartment_map=self.apt)
+        nav.safety.moving_forward = True
+        nav._drive_motors("forward", speed=12, steer_angle=0.0)
+        # speed=12 -> 28 + 12*0.55 = 34.6 -> 35% PWM (well below Picarx's 56% floor!)
+        self.assertEqual(car.motor_speed_pins[0].values[-1], 35)
+        self.assertEqual(car.motor_speed_pins[1].values[-1], 35)
+
 
 if __name__ == "__main__":
     unittest.main()

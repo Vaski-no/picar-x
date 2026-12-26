@@ -97,8 +97,8 @@ class PatrolConfig:
     cruise_speed: int = 12
     turn_speed: int = 12
     reverse_speed: int = 12
-    servo_step_deg: float = 2.0
-    servo_step_delay_s: float = 0.025
+    servo_step_deg: float = 1.5
+    servo_step_delay_s: float = 0.03
     safe_distance_cm: float = 40.0
     stop_distance_cm: float = 24.0
     stuck_check_window_s: float = 1.4
@@ -160,8 +160,8 @@ class PatrolConfig:
             cruise_speed=_env_int("CRUISE_SPEED", 12),
             turn_speed=_env_int("TURN_SPEED", 12),
             reverse_speed=_env_int("REVERSE_SPEED", 12),
-            servo_step_deg=_env_float("SERVO_STEP_DEG", 2.0),
-            servo_step_delay_s=_env_float("SERVO_STEP_DELAY_S", 0.025),
+            servo_step_deg=_env_float("SERVO_STEP_DEG", 1.5),
+            servo_step_delay_s=_env_float("SERVO_STEP_DELAY_S", 0.03),
             safe_distance_cm=_env_float("SAFE_DISTANCE_CM", 40.0),
             stop_distance_cm=_env_float("STOP_DISTANCE_CM", 24.0),
             stuck_check_window_s=_env_float("STUCK_CHECK_WINDOW_S", 1.4),

@@ -255,12 +255,18 @@ class SafetyNavigator:
                 self.safety.moving_forward = False
 
         if should_halt:
-            logger.warning(
-                "Safety reflex triggered! distance=%.1f cm cliff=%s grayscale=%s -> emergency stop",
-                self.safety.distance_cm,
-                cliff,
-                gs,
-            )
+            if cliff:
+                logger.warning(
+                    "Cliff reflex triggered! grayscale=%s (dist=%.1f cm) -> emergency stop & pull-back",
+                    gs,
+                    self.safety.distance_cm,
+                )
+            else:
+                logger.warning(
+                    "Obstacle reflex triggered! ultrasonic=%.1f cm (<= %.0f cm) -> emergency stop",
+                    self.safety.distance_cm,
+                    self.config.stop_distance_cm,
+                )
             with self._i2c_lock:
                 self.car.stop()
                 if cliff:
@@ -397,6 +403,47 @@ class SafetyNavigator:
         logger.info("AprilTag #%d localized PiCar-X in %s", tag.tag_id, anchor.room_name)
         return anchor.room_name
 
+    def _drive_motors(self, direction: str, speed: int, steer_angle: float = 0.0) -> None:
+        """Drive motors with true low-PWM support below SunFounder Picarx's 50% floor.
+
+        ``picarx.Picarx.set_motor_speed()`` maps any non-zero speed to ``int(speed/2) + 50``
+        (50%-100% PWM), which is still brisk on smooth wood floors. For ``0 < speed < 40`` on
+        real hardware, we let ``Picarx`` set motor directions (and give a brief 60 ms 50% kick
+        to break static friction), then drop PWM duty to ``28%..50%`` preserving Ackermann
+        differential scaling.
+        """
+        spd = max(0, min(100, int(speed)))
+        if spd == 0:
+            with self._i2c_lock:
+                self.car.stop()
+            return
+
+        with self._i2c_lock:
+            if direction == "forward":
+                self.car.forward(spd)
+            else:
+                self.car.backward(spd)
+
+        # On real Picarx hardware, apply gentle sub-50% PWM when speed < 40
+        motor_pins = getattr(self.car, "motor_speed_pins", None)
+        if motor_pins and len(motor_pins) >= 2 and spd < 40:
+            base_pwm = max(28.0, min(50.0, 28.0 + spd * 0.55))
+            abs_ang = min(30.0, abs(float(steer_angle)))
+            scale = (100.0 - abs_ang) / 100.0 if abs_ang > 0 else 1.0
+            if direction == "forward":
+                left_pwm = base_pwm * scale if steer_angle > 0 else base_pwm
+                right_pwm = base_pwm * scale if steer_angle < 0 else base_pwm
+            else:
+                left_pwm = base_pwm * scale if steer_angle < 0 else base_pwm
+                right_pwm = base_pwm * scale if steer_angle > 0 else base_pwm
+            if not self.config.simulate:
+                time.sleep(0.06)
+            with self._i2c_lock:
+                # Only apply if we weren't emergency-stopped during the 60 ms kick
+                if direction == "backward" or self.safety.moving_forward:
+                    motor_pins[0].pulse_width_percent(int(round(left_pwm)))
+                    motor_pins[1].pulse_width_percent(int(round(right_pwm)))
+
     def safe_forward(
         self,
         duration_s: float,
@@ -422,10 +469,9 @@ class SafetyNavigator:
         spd = speed if speed is not None else self.config.cruise_speed
         logger.info("Driving forward (speed=%d, steer=%.1f, duration=%.2fs, dist=%.1f cm)", spd, steer_angle, duration_s, status.distance_cm)
         self.set_steer_angle(steer_angle, smooth=True, cancel_event=cancel_event)
-        with self._i2c_lock:
-            with self._lock:
-                self.safety.moving_forward = True
-            self.car.forward(spd)
+        with self._lock:
+            self.safety.moving_forward = True
+        self._drive_motors("forward", spd, steer_angle=steer_angle)
 
         start_t = time.monotonic()
         deadline = start_t + max(0.0, duration_s)
@@ -498,8 +544,7 @@ class SafetyNavigator:
         with self._lock:
             self.safety.moving_forward = False
         self.set_steer_angle(steer_angle, smooth=True, cancel_event=cancel_event)
-        with self._i2c_lock:
-            self.car.backward(spd)
+        self._drive_motors("backward", spd, steer_angle=steer_angle)
         deadline = time.monotonic() + max(0.0, duration_s)
         try:
             while time.monotonic() < deadline:
@@ -520,12 +565,12 @@ class SafetyNavigator:
         turn_dir = direction if direction in (-1, 1) else self._turn_toggle
         self._turn_toggle *= -1
         # Step 1: Reverse while steering opposite to swing nose clear of snag/obstacle
-        self.safe_backward(duration_s=0.95, steer_angle=-28.0 * turn_dir, cancel_event=cancel_event)
+        self.safe_backward(duration_s=1.1, steer_angle=-28.0 * turn_dir, cancel_event=cancel_event)
         if cancel_event and cancel_event.is_set():
             return
         # Step 2: Pull forward steering into open space
         self.safe_forward(
-            duration_s=0.85,
+            duration_s=0.95,
             speed=self.config.turn_speed,
             steer_angle=28.0 * turn_dir,
             cancel_event=cancel_event,
@@ -593,7 +638,6 @@ class SafetyNavigator:
 
         steer = max(-28.0, min(28.0, new_pan * 0.6))
         self.set_steer_angle(steer, smooth=True)
-        with self._i2c_lock:
-            with self._lock:
-                self.safety.moving_forward = True
-            self.car.forward(self.config.turn_speed)
+        with self._lock:
+            self.safety.moving_forward = True
+        self._drive_motors("forward", self.config.turn_speed, steer_angle=steer)
