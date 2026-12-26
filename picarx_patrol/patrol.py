@@ -588,11 +588,18 @@ class PatrolEngine:
             self._emit_status()
 
     def _run_patrol_rooms(self, rooms: List[Any]) -> None:
-        for room in rooms:
+        max_legs = max(1, self.config.patrol_max_legs if len(rooms) > 1 else min(3, self.config.patrol_max_legs))
+        leg_s = max(0.5, self.config.patrol_leg_duration_s)
+        logger.info(
+            "Starting roam patrol (current_room=%s, legs=%d, leg_duration=%.1fs; AprilTags update room automatically)",
+            self.navigator.current_room,
+            max_legs,
+            leg_s,
+        )
+        for leg in range(1, max_legs + 1):
             if self._cancel_event.is_set():
                 return
-            logger.info("Patrolling room: %s", room.name)
-            self.navigator.current_room = room.name
+            logger.info("Patrol leg %d/%d (room=%s)", leg, max_legs, self.navigator.current_room)
             self._emit_status()
 
             # Sweep before driving
@@ -603,26 +610,54 @@ class PatrolEngine:
             if self._cancel_event.is_set():
                 return
 
-            # Advance cautiously across the room, using K-turn if an obstacle blocks the way
-            if not self.navigator.safe_forward(duration_s=1.2, cancel_event=self._cancel_event):
-                self.navigator.k_turn_escape(cancel_event=self._cancel_event)
+            # Advance across open floor; if a real obstacle blocks us, K-turn into open space
+            if not self.navigator.safe_forward(duration_s=leg_s, cancel_event=self._cancel_event):
+                if not self._cancel_event.is_set():
+                    self.navigator.k_turn_escape(cancel_event=self._cancel_event)
 
-            # Second sweep at the new vantage point
+        # Final 180-degree sweep at end of patrol
+        if not self._cancel_event.is_set():
             self.navigator.sweep_room(
                 on_step=lambda _pan: (self._log_imx500_observations(), False)[1],
                 cancel_event=self._cancel_event,
             )
 
+    def _hold_for_frigate_face_id(self, query: SearchQuery) -> Optional[Sighting]:
+        """Hold camera steady when IMX500 spots a person so Frigate+Coral can identify them by name."""
+        hold_s = max(0.2, self.config.face_hold_seconds)
+        logger.info(
+            "Person spotted by IMX500 while searching for '%s'; holding %.1fs for Frigate face recognition...",
+            query.raw_text,
+            hold_s,
+        )
+        deadline = time.time() + hold_s
+        while time.time() < deadline and not self._cancel_event.is_set():
+            hit = self._matches_query(query)
+            if hit:
+                return hit
+            # Keep camera gently centered on the person so Frigate gets a clear face crop
+            dets = self.vision.get_latest_detections(max_age_s=1.0)
+            people = [d for d in dets if d.label.lower() == "person"]
+            if people:
+                target = max(people, key=lambda d: d.width * d.height)
+                self.navigator.track_detection_step(
+                    target, self.vision.width, self.vision.height, follow_drive=False
+                )
+            time.sleep(0.2)
+        return self._matches_query(query)
+
     def _run_search_and_find(self, query: SearchQuery) -> Optional[Sighting]:
-        rooms = self.apartment_map.plan_patrol_order(start_room=self.navigator.current_room)
-        # Prioritize room where the target was last seen!
         prior = self.sightings.lookup(query.identity_name or query.coco_label or query.raw_text)
         if prior:
-            prior_rm = self.apartment_map.room_by_name(prior.room)
-            if prior_rm and prior_rm in rooms:
-                rooms.remove(prior_rm)
-                rooms.insert(0, prior_rm)
+            logger.info(
+                "Target '%s' was last seen in %s (source=%s)",
+                query.raw_text,
+                prior.room,
+                prior.source,
+            )
 
+        max_legs = max(1, self.config.patrol_max_legs)
+        leg_s = max(0.5, self.config.patrol_leg_duration_s)
         found_sighting: List[Sighting] = []
 
         def _check_step(_pan: float) -> bool:
@@ -631,13 +666,26 @@ class PatrolEngine:
             if hit:
                 found_sighting.append(hit)
                 return True
+            # If searching for a person's name and IMX500 sees *any* person, pause for Frigate Face ID!
+            if query.identity_name:
+                dets = self.vision.get_latest_detections(max_age_s=1.5)
+                if any(d.label.lower() == "person" for d in dets):
+                    face_hit = self._hold_for_frigate_face_id(query)
+                    if face_hit:
+                        found_sighting.append(face_hit)
+                        return True
             return False
 
-        for room in rooms:
+        for leg in range(1, max_legs + 1):
             if self._cancel_event.is_set():
                 return None
-            logger.info("Searching for '%s' in %s...", query.raw_text, room.name)
-            self.navigator.current_room = room.name
+            logger.info(
+                "Searching for '%s' — leg %d/%d (room=%s)...",
+                query.raw_text,
+                leg,
+                max_legs,
+                self.navigator.current_room,
+            )
             self._emit_status()
 
             if self.navigator.sweep_room(on_step=_check_step, cancel_event=self._cancel_event):
@@ -645,10 +693,12 @@ class PatrolEngine:
             if self._cancel_event.is_set():
                 return None
 
-            if not self.navigator.safe_forward(duration_s=1.2, cancel_event=self._cancel_event):
-                self.navigator.k_turn_escape(cancel_event=self._cancel_event)
+            if not self.navigator.safe_forward(duration_s=leg_s, cancel_event=self._cancel_event):
+                if not self._cancel_event.is_set():
+                    self.navigator.k_turn_escape(cancel_event=self._cancel_event)
 
-            if self.navigator.sweep_room(on_step=_check_step, cancel_event=self._cancel_event):
+            # Quick check right after moving before next sweep
+            if _check_step(0.0):
                 break
 
         if found_sighting:
@@ -660,7 +710,7 @@ class PatrolEngine:
             if self.on_search_found:
                 self.on_search_found(hit, jpeg)
             return hit
-        logger.info("Search finished: '%s' not found.", query.raw_text)
+        logger.info("Search finished after %d legs: '%s' not found.", max_legs, query.raw_text)
         return None
 
     def _run_follow_person(self) -> None:

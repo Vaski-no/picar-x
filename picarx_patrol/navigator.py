@@ -181,13 +181,39 @@ class SafetyNavigator:
             else:
                 self.car.reset()
 
-    def poll_sensors_once(self) -> SafetyStatus:
-        """Read ultrasonic + grayscale sensors once and enforce safety stop if needed."""
+    def _read_filtered_distance(self) -> float:
+        """Read ultrasonic distance with a 2-ping confirmation for close readings.
+
+        DC motor startup on PiCar-X can induce a single-sample EMI glitch (e.g., 96 cm -> 6 cm
+        in 35 ms). Requiring a confirming ping ~25 ms later eliminates phantom stops while
+        preserving sub-50 ms reaction time for real walls and furniture.
+        """
         with self._ultrasonic_lock:
             try:
-                raw_dist = float(self.car.get_distance())
+                first = float(self.car.get_distance())
             except Exception:
-                raw_dist = -1.0
+                return -1.0
+
+            if 0 < first <= self.config.stop_distance_cm:
+                time.sleep(0.025)
+                try:
+                    second = float(self.car.get_distance())
+                except Exception:
+                    return first
+                if second > self.config.stop_distance_cm:
+                    logger.debug(
+                        "Rejected single-sample ultrasonic glitch (%.1f cm -> %.1f cm)",
+                        first,
+                        second,
+                    )
+                    return second
+                if second > 0:
+                    return min(first, second)
+            return first
+
+    def poll_sensors_once(self) -> SafetyStatus:
+        """Read ultrasonic + grayscale sensors once and enforce safety stop if needed."""
+        raw_dist = self._read_filtered_distance()
 
         adc_poisoned = False
         gs: List[float] = []
@@ -334,7 +360,14 @@ class SafetyNavigator:
         deadline = time.time() + max(0.0, duration_s)
         completed = True
         try:
-            while time.time() < deadline:
+            # Brief settle delay so DC motor startup inrush doesn't immediately glitch HC-SR04
+            settle_end = min(deadline, time.time() + 0.08)
+            while time.time() < settle_end:
+                if cancel_event and cancel_event.is_set():
+                    completed = False
+                    break
+                time.sleep(0.02)
+            while completed and time.time() < deadline:
                 if cancel_event and cancel_event.is_set():
                     completed = False
                     break

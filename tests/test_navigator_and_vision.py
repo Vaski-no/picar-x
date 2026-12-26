@@ -171,6 +171,29 @@ class TestNavigatorAndVision(unittest.TestCase):
                     if v is not None:
                         os.environ[k] = v
 
+    def test_ultrasonic_single_emi_glitch_rejected(self) -> None:
+        class GlitchyCar(SimulatedCar):
+            def __init__(self, readings):
+                super().__init__(distance_cm=96.0)
+                self._readings = list(readings)
+
+            def get_distance(self) -> float:
+                return self._readings.pop(0) if self._readings else 96.0
+
+        # Single 6.0 cm EMI spike followed by 94.0 cm confirmation -> NOT blocked
+        car_glitch = GlitchyCar([6.0, 94.0])
+        nav = SafetyNavigator(car=car_glitch, config=self.cfg, apartment_map=self.apt)
+        st = nav.poll_sensors_once()
+        self.assertFalse(st.obstacle_blocked)
+        self.assertAlmostEqual(st.distance_cm, 94.0, places=1)
+
+        # Two consecutive close readings (15.0 cm, 14.0 cm) -> BLOCKED
+        car_real = GlitchyCar([15.0, 14.0])
+        nav2 = SafetyNavigator(car=car_real, config=self.cfg, apartment_map=self.apt)
+        st2 = nav2.poll_sensors_once()
+        self.assertTrue(st2.obstacle_blocked)
+        self.assertAlmostEqual(st2.distance_cm, 14.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

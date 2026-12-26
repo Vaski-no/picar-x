@@ -158,6 +158,38 @@ class TestPatrolAndMqtt(unittest.TestCase):
         self.assertEqual(found_events[0]["label"], "cell phone")
         self.assertEqual(found_events[0]["source"], "imx500")
 
+    def test_person_hold_waits_for_frigate_face_id(self) -> None:
+        import threading
+
+        self.cfg.face_hold_seconds = 1.5
+        mock_mqtt = MockMqttClient()
+        bridge = HomeAssistantMqttBridge(self.cfg, self.engine, mqtt_client=mock_mqtt)
+        bridge.start()
+
+        # IMX500 spots an unidentified person while searching for "sao"
+        self.vision.inject_simulated_state(
+            detections=[Detection(label="person", confidence=0.85, x=220, y=120, width=160, height=260)]
+        )
+
+        # Frigate recognizes "sao" ~0.35s later while the car holds the camera steady
+        def _send_face() -> None:
+            time.sleep(0.35)
+            bridge.handle_message(
+                "frigate/tracked_object_update",
+                json.dumps({"type": "face", "id": "f1", "camera": "picarx", "name": "sao", "score": 0.92}),
+            )
+
+        t = threading.Thread(target=_send_face, daemon=True)
+        t.start()
+        bridge.handle_message("picarx/cmd/search_target", "sao")
+        t.join(timeout=2.0)
+        time.sleep(0.4)
+
+        found_events = [json.loads(p) for t, p, _ in mock_mqtt.published if t == "picarx/event/found"]
+        self.assertTrue(found_events, "Expected face-hold to catch delayed Frigate face ID for 'sao'")
+        self.assertEqual(found_events[0]["identity"], "sao")
+        self.assertEqual(found_events[0]["source"], "frigate")
+
 
 if __name__ == "__main__":
     unittest.main()

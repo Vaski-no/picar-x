@@ -103,6 +103,9 @@ class PatrolConfig:
     enable_cliff_guard: bool = True
     default_head_tilt: int = 12
     patrol_sweep_pause_s: float = 0.7
+    patrol_leg_duration_s: float = 3.5
+    patrol_max_legs: int = 8
+    face_hold_seconds: float = 3.5
 
     # Optional SunFounder 2.1.x local offline TTS (Piper / Espeak via picarx.tts)
     enable_tts: bool = False
@@ -159,6 +162,9 @@ class PatrolConfig:
             enable_cliff_guard=_env_bool("ENABLE_CLIFF_GUARD", True),
             default_head_tilt=_env_int("DEFAULT_HEAD_TILT", 12),
             patrol_sweep_pause_s=_env_float("PATROL_SWEEP_PAUSE_S", 0.7),
+            patrol_leg_duration_s=_env_float("PATROL_LEG_DURATION_S", 3.5),
+            patrol_max_legs=_env_int("PATROL_MAX_LEGS", 8),
+            face_hold_seconds=_env_float("FACE_HOLD_SECONDS", 3.5),
             enable_tts=_env_bool("ENABLE_TTS", False),
             tts_engine=os.getenv("TTS_ENGINE", "piper"),
             tts_model=os.getenv("TTS_MODEL", "en_US-ryan-low"),
